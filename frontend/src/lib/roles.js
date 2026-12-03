@@ -9,13 +9,42 @@ const a = (utilisateur, roles) =>
     Boolean(utilisateur && (utilisateur.is_superuser || utilisateur.role === 'admin' || roles.includes(utilisateur.role)));
 
 export const ROLES_SOUMISSION = ['demandeur', 'agent_direction'];
-export const ROLES_AUTORISATION = ['agent_dsid'];
-export const ROLES_VALIDATION = ['agent_validation'];
+export const ROLES_CHOIX_AUTORITE = ['agent_dsid'];
+export const ROLES_AUTORISATION = ['dg', 'dga', 'directeur_dsid'];
 export const ROLES_SORTIE = ['agent_came'];
+export const ROLES_RECEPTION = ['agent_came'];
+// Les actions de réparation sont réservées à l'agent de maintenance (pas au CAME).
+export const ROLES_MAINTENANCE = ['agent_maintenance'];
+// Envoi : CAME et demandeur (article de son entité). Actions : maintenance seule.
+// L'agent de maintenance ne crée pas de dossier : il le suit et le clôture.
+export const ROLES_ENVOI_REPARATION = ['agent_came', 'demandeur'];
+// L'import CSV suit la règle de saisie des entrées (services.ROLES_IMPORT_ENTREE).
+export const ROLES_IMPORT_ENTREE = ['agent_dsid', 'agent_came'];
 
-export const peutAutoriser = (u) => a(u, ROLES_AUTORISATION);
-export const peutValider = (u) => a(u, ROLES_VALIDATION);
+// Le serveur exige exactement le rôle Agent DSID (sans exemption administrateur).
+export const peutChoisirAutorite = (u) =>
+  Boolean(u && ROLES_CHOIX_AUTORITE.includes(u.role));
+
+export const peutDeciderDsid = (u) =>
+  Boolean(u && ROLES_CHOIX_AUTORITE.includes(u.role));
+
 export const peutSortir = (u) => a(u, ROLES_SORTIE);
+
+export const peutReceptionner = (u) => a(u, ROLES_RECEPTION);
+
+export const peutImporterEntree = (u) => a(u, ROLES_IMPORT_ENTREE);
+
+export const peutMaintenir = (u) => a(u, ROLES_MAINTENANCE);
+
+export const peutEnvoyerReparation = (u) => a(u, ROLES_ENVOI_REPARATION);
+
+export const peutAutoriserRole = (u) =>
+  Boolean(u && ROLES_AUTORISATION.includes(u.role));
+
+// Seul le compte du rôle exactement désigné par le DSID peut décider
+// (le serveur applique la même règle, sans exemption administrateur).
+export const peutAutoriserLigne = (u, bon) =>
+  Boolean(u && bon && bon.autorite_choisie && u.role === bon.autorite_choisie);
 
 // Rôle capable de soumettre un bon (sans tenir compte de qui l'a créé).
 export const peutSoumettreRole = (u) => a(u, ROLES_SOUMISSION);

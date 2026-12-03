@@ -13,6 +13,7 @@ class Utilisateur(AbstractUser):
         ('dga', 'Directeur Général Adjoint (DGA)'),
         ('directeur_dsid', 'Directeur DSID'),
         ('agent_came', 'Agent CAME'),
+        ('agent_maintenance', 'Agent de maintenance'),
         ('demandeur', 'Demandeur'),
         ('agent_direction', 'Agent de direction'),
         ('auditeur', 'Auditeur'),
@@ -70,6 +71,14 @@ class Entite(models.Model):
 
 
 class TypeArticle(models.Model):
+    NATURE_CHOICES = [
+        ('materiel', 'Matériel'),
+        ('logiciel', 'Logiciel'),
+        ('licence', 'Licence logicielle'),
+        ('abonnement', 'Abonnement'),
+        ('service', 'Service numérique'),
+    ]
+
     nom_type_article = models.CharField(max_length=150)
     quantite_stock = models.PositiveIntegerField(default=0)
     gestion_individuelle = models.BooleanField(default=False)
@@ -77,6 +86,15 @@ class TypeArticle(models.Model):
     marque = models.CharField(max_length=150, blank=True, null=True)
     caracteristique = models.TextField(blank=True, null=True)
     categorie = models.ForeignKey(Categorie, on_delete=models.PROTECT, related_name='types_article')
+
+    # Logiciels, licences, abonnements et services numériques.
+    nature = models.CharField(max_length=20, choices=NATURE_CHOICES, default='materiel')
+    date_expiration = models.DateField(blank=True, null=True)
+    jours_alerte = models.PositiveSmallIntegerField(default=30)
+
+    # Seuils du moteur de récidive, ajustables par type d'article.
+    seuil_recidive = models.PositiveSmallIntegerField(default=3)
+    fenetre_recidive_jours = models.PositiveIntegerField(default=365)
 
     class Meta:
         constraints = [
@@ -92,8 +110,18 @@ class Entree(models.Model):
         ('achat', 'Achat'),
         ('don', 'Don'),
     ]
+    STATUT_CHOICES = [
+        ('en_attente_reception', 'En attente de réception CAME'),
+        ('receptionnee', 'Réception confirmée'),
+    ]
 
     date_entree = models.DateField()
+    statut = models.CharField(max_length=30, choices=STATUT_CHOICES, default='en_attente_reception')
+    reception_confirmee_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='receptions_entrees'
+    )
+    reception_confirmee_le = models.DateTimeField(blank=True, null=True)
     document = models.CharField(max_length=255, blank=True, null=True)  # ancien champ texte conservé pour l'historique
     document_fichier = models.FileField(upload_to='documents/entrees/%Y/%m/', blank=True, null=True)
     ref_entree = models.CharField(max_length=100, unique=True)
@@ -126,6 +154,8 @@ class Entree(models.Model):
 
 class LigneEntree(models.Model):
     quantite = models.PositiveIntegerField()
+    # Quantité physiquement reçue et confirmée par le CAME (null tant que non confirmée).
+    quantite_recue = models.PositiveIntegerField(blank=True, null=True)
 
     entree = models.ForeignKey(Entree, on_delete=models.CASCADE, related_name='lignes')
     type_article = models.ForeignKey(TypeArticle, on_delete=models.PROTECT, related_name='lignes_entree')
@@ -135,13 +165,34 @@ class LigneEntree(models.Model):
 
 
 class Article(models.Model):
+    STATUT_CHOICES = [
+        ('en_stock', 'En stock (CAME)'),
+        ('sorti', 'Sorti (chez le demandeur)'),
+        ('en_reparation', 'En réparation'),
+        ('hors_service', 'Hors service'),
+    ]
+
     qr_code = models.CharField(max_length=255, unique=True, blank=True, null=True)
     num_serie = models.CharField(max_length=150, blank=True, null=True)
     ref_article = models.CharField(max_length=150)
     # marque et caracteristique retirés (Mois 2) -> déplacés vers TypeArticle.
+    cle_licence = models.CharField(max_length=255, blank=True, null=True)
+    # Surcharge facultative d'une licence : vide = date d'expiration du TypeArticle.
+    date_expiration = models.DateField(blank=True, null=True)
+
+    # Suivi du détenteur physique : alimente le stock du demandeur et les réparations.
+    statut = models.CharField(max_length=20, choices=STATUT_CHOICES, default='en_stock')
+    entite_actuelle = models.ForeignKey(
+        Entite, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='articles_detenus'
+    )
 
     type_article = models.ForeignKey(TypeArticle, on_delete=models.PROTECT, related_name='articles')
     ligne_entree = models.ForeignKey(LigneEntree, on_delete=models.PROTECT, related_name='articles')
+
+    @property
+    def date_expiration_effective(self):
+        return self.date_expiration or self.type_article.date_expiration
 
     def __str__(self):
         return self.ref_article
@@ -150,13 +201,16 @@ class Article(models.Model):
 class BonSortie(models.Model):
     STATUT_CHOICES = [
         ('brouillon', 'Brouillon'),
+        ('en_attente_decision_dsid', 'En attente de la décision du DSID'),
         ('en_attente_choix_autorite', "En attente du choix de l'autorité par le DSID"),
         ('en_attente_autorisation', "En attente de la décision de l'autorité"),
         # Statut historique conservé pour les anciens bons déjà traités par le DCA.
         ('en_attente_validation', 'Ancienne étape de validation DCA'),
         ('valide', 'Validé'),
         ('refuse', 'Refusé'),
+        ('partiellement_sorti', 'Partiellement sorti'),
         ('sorti', 'Sorti'),
+        ('cloture', 'Clôturé avec reliquat non livré'),
     ]
 
     reference_bs = models.CharField(max_length=100, unique=True)
@@ -183,6 +237,12 @@ class BonSortie(models.Model):
         related_name='choix_autorite_bons_sortie'
     )
     autorite_choisie_le = models.DateTimeField(blank=True, null=True)
+    motif_cloture = models.TextField(blank=True, default='')
+    cloture_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='bons_sortie_clotures'
+    )
+    cloture_le = models.DateTimeField(blank=True, null=True)
 
     def __str__(self):
         return self.reference_bs
@@ -195,6 +255,8 @@ class LigneBSortie(models.Model):
         ('refusee', 'Refusée'),
         ('validee', 'Validée'),
         ('rejetee', 'Rejetée'),
+        ('partiellement_sortie', 'Partiellement sortie'),
+        ('cloturee', 'Reliquat clôturé non livré'),
         ('sortie', 'Sortie'),
     ]
 
@@ -217,7 +279,8 @@ class Intervient(models.Model):
     maintenant ligne par ligne, pas au niveau du BonSortie entier.
     """
     ROLE_CHOICES = [
-        ('autorisation', 'Autorisation DSID'),
+        ('decision_dsid', 'Décision du DSID (quantité proposée)'),
+        ('autorisation', "Décision de l'autorité désignée"),
         # Valeur historique conservée pour les interventions antérieures à la nouvelle règle.
         ('validation', 'Ancienne validation DCA'),
     ]
@@ -244,8 +307,8 @@ class LigneSortie(models.Model):
 
     sortie = models.ForeignKey('Sortie', on_delete=models.CASCADE, related_name='lignes')
     # Lien direct ajouté (Mois 2) : une ligne de sortie correspond toujours
-    # exactement à une ligne de demande d'origine.
-    ligne_bsortie = models.OneToOneField(LigneBSortie, on_delete=models.PROTECT, related_name='ligne_sortie')
+    # à une ligne de demande d'origine ; plusieurs livraisons partielles peuvent viser cette ligne.
+    ligne_bsortie = models.ForeignKey(LigneBSortie, on_delete=models.PROTECT, related_name='lignes_sortie')
     type_article = models.ForeignKey(TypeArticle, on_delete=models.PROTECT, related_name='lignes_sortie')
 
     def __str__(self):
@@ -257,9 +320,9 @@ class Sortie(models.Model):
     document_livraison = models.FileField(upload_to='documents/livraisons/%Y/%m/', blank=True, null=True)
     # Maintenu automatiquement = somme des LigneSortie.quantite_livree liées (logique dans services.py).
     quantite = models.PositiveIntegerField()
-    ref_sortie = models.CharField(max_length=100, unique=True)
+    ref_sortie = models.CharField(max_length=150, unique=True)
 
-    bon_sortie = models.OneToOneField(BonSortie, on_delete=models.PROTECT, related_name='sortie')
+    bon_sortie = models.ForeignKey(BonSortie, on_delete=models.PROTECT, related_name='sorties')
     articles = models.ManyToManyField(Article, related_name='sorties')
 
     def __str__(self):
@@ -273,8 +336,10 @@ class Mouvement(models.Model):
         ('retour', 'Retour'),
         ('controle_retour', 'Contrôle de retour'),
         ('reintegration', 'Réintégration en stock'),
+        ('reparation', 'Envoi en réparation'),
         ('mise_hors_service', 'Mise hors service'),
         ('perte', 'Perte déclarée'),
+        ('restitution', 'Restitution à l’entité'),
         ('correction', 'Correction'),
     ]
 
@@ -314,3 +379,151 @@ class Mouvement(models.Model):
     def __str__(self):
         cible = self.article if self.article else f"{self.quantite} x {self.type_article}"
         return f"{self.type_mouvement} — {cible} ({self.date_mouvement:%Y-%m-%d})"
+
+
+class ProblemeReparation(models.Model):
+    """Mot-clé de panne propre à un type d'article (catalogue du moteur)."""
+
+    type_article = models.ForeignKey(
+        TypeArticle, on_delete=models.CASCADE, related_name='problemes_reparation'
+    )
+    libelle = models.CharField(max_length=150)
+    ordre = models.PositiveSmallIntegerField(default=0)
+    actif = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['ordre', 'libelle']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['type_article', 'libelle'],
+                name='unique_probleme_par_type',
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.libelle} ({self.type_article})"
+
+
+class SolutionReparation(models.Model):
+    """Solution proposée pour un problème de réparation."""
+
+    TYPE_ACTION_CHOICES = [
+        ('conseil', 'Conseil / vérification'),
+        ('piece', 'Remplacement de pièce'),
+        ('remplacement_article', 'Remplacement de l’article'),
+        ('mise_hors_service', 'Mise hors service'),
+    ]
+
+    probleme = models.ForeignKey(
+        ProblemeReparation, on_delete=models.CASCADE, related_name='solutions'
+    )
+    libelle = models.CharField(max_length=200)
+    type_action = models.CharField(
+        max_length=30, choices=TYPE_ACTION_CHOICES, default='conseil'
+    )
+    ordre = models.PositiveSmallIntegerField(default=0)
+    actif = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['ordre', 'libelle']
+
+    def __str__(self):
+        return f"{self.libelle} ({self.probleme})"
+
+
+class Reparation(models.Model):
+    """Cycle de vie d'un article individualisé envoyé en réparation."""
+
+    ETAT_CHOICES = [
+        ('en_cours', 'En cours de réparation'),
+        ('terminee', 'Réparation effectuée'),
+        ('remise_en_stock', 'Remise en stock'),
+        ('restituee_entite', 'Restituée à l’entité'),
+    ]
+    DIAGNOSTIC_CHOICES = [
+        ('en_attente', 'En attente de diagnostic'),
+        ('confirme', 'Problème signalé confirmé'),
+        ('infirme', 'Problème signalé infirmé'),
+    ]
+    DECISION_CHOICES = [
+        ('reparer', 'Réparer'),
+        ('remplacer', 'Remplacer'),
+        ('hors_service', 'Mettre hors service'),
+        ('autre', 'Autre décision'),
+    ]
+
+    ref_reparation = models.CharField(max_length=150, unique=True)
+    article = models.ForeignKey(Article, on_delete=models.PROTECT, related_name='reparations')
+    # Entité qui détenait l'article avant l'envoi ; null = article du stock CAME.
+    entite_origine = models.ForeignKey(
+        Entite, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_origine'
+    )
+    motif = models.TextField()
+    # Mots-clés signalés par l'expéditeur, puis problème réel constaté par la maintenance.
+    problemes_signales = models.ManyToManyField(
+        ProblemeReparation, blank=True, related_name='reparations_signalees'
+    )
+    probleme_constate = models.ForeignKey(
+        ProblemeReparation, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_constatees'
+    )
+    solution_proposee = models.ForeignKey(
+        SolutionReparation, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_proposees'
+    )
+    diagnostic_confirme = models.CharField(
+        max_length=20, choices=DIAGNOSTIC_CHOICES, default='en_attente'
+    )
+    diagnostic_agent = models.TextField(blank=True, default='')
+    date_diagnostic = models.DateTimeField(blank=True, null=True)
+    diagnostic_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_diagnostiquees'
+    )
+    decision = models.CharField(max_length=20, choices=DECISION_CHOICES, blank=True, default='')
+    decision_raisons = models.TextField(blank=True, default='')
+    decision_partagee = models.BooleanField(default=False)
+    date_partage_decision = models.DateTimeField(blank=True, null=True)
+    decision_partagee_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_decisions_partagees'
+    )
+    prestataire = models.CharField(max_length=150, blank=True, null=True)
+    commentaire = models.TextField(blank=True, default='')
+    # Raison du choix final : remise au stock CAME ou restitution à l'entité.
+    motif_retour = models.TextField(blank=True, default='')
+    etat = models.CharField(max_length=20, choices=ETAT_CHOICES, default='en_cours')
+
+    date_envoi = models.DateTimeField(auto_now_add=True)
+    envoyee_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, related_name='reparations_envoyees'
+    )
+    date_retour = models.DateTimeField(blank=True, null=True)
+    terminee_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_terminees'
+    )
+    date_remise_en_stock = models.DateTimeField(blank=True, null=True)
+    remise_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_remises'
+    )
+    date_restitution = models.DateTimeField(blank=True, null=True)
+    restituee_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_restituees'
+    )
+    # Justificatif de sortie du matériel (remise au CAME ou restitution à l'entité).
+    document_fichier = models.FileField(upload_to='documents/reparations/%Y/%m/', blank=True, null=True)
+    document_televerse_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_documents'
+    )
+    document_televerse_le = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        ordering = ['-date_envoi', '-id']
+
+    def __str__(self):
+        return f"{self.ref_reparation} — {self.article}"

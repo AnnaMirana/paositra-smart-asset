@@ -1,13 +1,12 @@
 import { useState } from 'react'
 
-// Affiche /public/logo-paositra.png s'il existe ; sinon une pastille bleue et jaune.
-// (Voir public/LISEZ-MOI-LOGO.txt)
+// Affiche /public/logo_paositra.png s'il existe ; sinon une pastille bleue et jaune.
 export default function Logo({ clair = false }) {
     const [imageOk, setImageOk] = useState(true);
     return (
         <div className={`logo ${clair ? 'logo-clair' : ''}`}>
             {imageOk ? (
-                <img src="/logo-paositra.png" alt="Paositra Malagasy" onError={() => setImageOk(false)} />
+                <img src="/logo_paositra.png" alt="Paositra Malagasy" onError={() => setImageOk(false)} />
             ) : (
                 <span className="logo-mark" aria-hidden="true">
                     P

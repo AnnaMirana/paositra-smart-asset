@@ -8,11 +8,15 @@ export function Badge({ ton = 'gris', children }) {
 
 const TON_STATUT = {
   brouillon: 'gris',
+  en_attente_decision_dsid: 'bleu',
+  en_attente_choix_autorite: 'bleu',
   en_attente_autorisation: 'jaune',
   en_attente_validation: 'bleu',
   valide: 'vert',
   refuse: 'rouge',
+  partiellement_sorti: 'jaune',
   sorti: 'marine',
+  cloture: 'gris',
 };
 const TON_ETAT = {
   demandee: 'gris',

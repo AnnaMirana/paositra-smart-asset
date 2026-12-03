@@ -59,6 +59,63 @@ export const api = {
       donnees
     ),
 
+  confirmerReceptionEntree: (entreeId, receptions) =>
+    requete(
+      'POST',
+      `/entrees/${entreeId}/confirmer_reception/`,
+      { receptions }
+    ),
+
+  importerCsvEntree: (donnees, fichier, verifier = false) =>
+    requeteMultipartDonnees(
+      'POST',
+      `/entrees/importer-csv/${verifier ? '?verifier=1' : ''}`,
+      donnees,
+      fichier,
+      'fichier'
+    ),
+
+  // --- Maintenance / réparations ---
+  reparations: (params) =>
+    requete('GET', `/reparations/${construireQuery(params)}`).then(asList),
+
+  envoyerReparation: (donnees) =>
+    requete('POST', '/reparations/envoyer/', donnees),
+
+  terminerReparation: (id, commentaire) =>
+    requete('POST', `/reparations/${id}/terminer/`, { commentaire }),
+
+  remettreEnStock: (id, motif) =>
+    requete('POST', `/reparations/${id}/remettre-en-stock/`, { motif }),
+
+  restituerEntite: (id, motif) =>
+    requete('POST', `/reparations/${id}/restituer-entite/`, { motif }),
+
+  televerserDocumentReparation: (id, fichier) =>
+    requeteMultipart(
+      'POST',
+      `/reparations/${id}/televerser-document/`,
+      fichier,
+      'document_fichier'
+    ),
+
+  analyserReparation: (id) =>
+    requete('GET', `/reparations/${id}/analyse/`),
+
+  diagnostiquerReparation: (id, donnees) =>
+    requete('POST', `/reparations/${id}/diagnostiquer/`, donnees),
+
+  // --- Catalogue des pannes et solutions ---
+  problemes: (params) =>
+    requete('GET', `/problemes/${construireQuery(params)}`).then(asList),
+
+  solutions: (params) =>
+    requete('GET', `/solutions/${construireQuery(params)}`).then(asList),
+
+  // --- Stock détenu par une entité (demandeur) ---
+  monStock: (entiteId) =>
+    requete('GET', `/mon-stock/${construireQuery({ entite: entiteId })}`),
+
   // --- Workflow du bon de sortie ---
   ajouterLigneBon: (bonId, donnees) =>
     requete(
@@ -70,6 +127,20 @@ export const api = {
   soumettre: (bonId) =>
     requete('POST', `/bons-sortie/${bonId}/soumettre/`),
 
+  choisirAutorite: (bonId, autorite) =>
+    requete(
+      'POST',
+      `/bons-sortie/${bonId}/choisir_autorite/`,
+      { autorite }
+    ),
+
+  decider: (ligneId, quantite, motif) =>
+    requete(
+      'POST',
+      `/lignes-bsortie/${ligneId}/decider/`,
+      { quantite, motif }
+    ),
+
   autoriser: (ligneId, quantite, motif) =>
     requete(
       'POST',
@@ -77,21 +148,14 @@ export const api = {
       { quantite, motif }
     ),
 
-  valider: (ligneId, quantite, motif) =>
-    requete(
-      'POST',
-      `/lignes-bsortie/${ligneId}/valider/`,
-      { quantite, motif }
-    ),
+  optionsSortie: (bonId) =>
+    requete('GET', `/sorties/options/?bon_sortie=${bonId}`),
 
-  effectuerSortie: (donnees, preuve) =>
-    requeteMultipartDonnees(
-      'POST',
-      '/sorties/effectuer/',
-      donnees,
-      preuve,
-      'document_livraison'
-    ),
+  effectuerSortie: (donnees) =>
+    requete('POST', '/sorties/effectuer/', donnees),
+
+  cloturerReliquat: (bonId, motif) =>
+    requete('POST', '/sorties/cloturer-reliquat/', { bon_sortie: bonId, motif }),
 
   televerserDocumentBon: (id, fichier) =>
     requeteMultipart(

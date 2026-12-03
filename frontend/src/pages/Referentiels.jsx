@@ -3,6 +3,7 @@ import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import {
   Alert,
+  Badge,
   Card,
   Empty,
   ErreurChargement,
@@ -10,12 +11,14 @@ import {
   Loading,
   PageHeader,
 } from '../components/ui';
+import { libelleExpiration, NATURES, TYPES_SOLUTION } from '../lib/format';
 
 const ONGLET = [
   'entites',
   'categories',
   'types',
   'fournisseurs',
+  'pannes',
 ];
 
 const LIBELLES = {
@@ -23,6 +26,7 @@ const LIBELLES = {
   categories: 'Catégories',
   types: 'Types d’articles',
   fournisseurs: 'Fournisseurs',
+  pannes: 'Pannes & solutions',
 };
 
 const RESSOURCES = {
@@ -30,6 +34,7 @@ const RESSOURCES = {
   categories: 'categories',
   types: 'types-article',
   fournisseurs: 'fournisseurs',
+  pannes: 'problemes',
 };
 
 const FORMULAIRES = {
@@ -47,6 +52,11 @@ const FORMULAIRES = {
     marque: '',
     caracteristique: '',
     gestion_individuelle: false,
+    nature: 'materiel',
+    date_expiration: '',
+    jours_alerte: 30,
+    seuil_recidive: 3,
+    fenetre_recidive_jours: 365,
   },
   fournisseurs: {
     nom_fournisseur: '',
@@ -64,6 +74,7 @@ export default function Referentiels() {
     categories: [],
     types: [],
     fournisseurs: [],
+    problemes: [],
   });
 
   const [loading, setLoading] = useState(true);
@@ -73,21 +84,34 @@ export default function Referentiels() {
   const [form, setForm] = useState({ ...FORMULAIRES.entites });
   const [elementModifie, setElementModifie] = useState(null);
 
+  // Onglet « Pannes & solutions » : deux formulaires distincts.
+  const [modePannes, setModePannes] = useState(null); // 'panne' | 'solution'
+  const [panneEdition, setPanneEdition] = useState(null);
+  const [solutionEdition, setSolutionEdition] = useState(null);
+  const [formPanne, setFormPanne] = useState({
+    type_article: '', libelle: '', ordre: 0, actif: true,
+  });
+  const [formSolution, setFormSolution] = useState({
+    probleme: '', libelle: '', type_action: 'conseil', ordre: 0, actif: true,
+  });
+
   const estAdmin = Boolean(
     user && (user.role === 'admin' || user.is_superuser)
   );
+  const peutGererCatalogue = estAdmin || Boolean(user && user.role === 'agent_maintenance');
 
   async function charger() {
     setLoading(true);
     setErreur('');
 
     try {
-      const [entites, categories, types, fournisseurs] =
+      const [entites, categories, types, fournisseurs, problemes] =
         await Promise.all([
           api.list('entites'),
           api.list('categories'),
           api.list('types-article'),
           api.list('fournisseurs'),
+          api.list('problemes'),
         ]);
 
       setDonnees({
@@ -95,6 +119,7 @@ export default function Referentiels() {
         categories,
         types,
         fournisseurs,
+        problemes,
       });
     } catch (e) {
       setErreur(e.message);
@@ -118,8 +143,136 @@ export default function Referentiels() {
     setOnglet(nouvelOnglet);
     setForm({ ...FORMULAIRES[nouvelOnglet] });
     setElementModifie(null);
+    setModePannes(null);
+    setPanneEdition(null);
+    setSolutionEdition(null);
     setErreur('');
     setMessage('');
+  }
+
+  // ----- Pannes & solutions -----
+
+  function changerPanne(cle, valeur) {
+    setFormPanne((ancien) => ({ ...ancien, [cle]: valeur }));
+  }
+
+  function changerSolution(cle, valeur) {
+    setFormSolution((ancien) => ({ ...ancien, [cle]: valeur }));
+  }
+
+  function nouvellePanne() {
+    setModePannes('panne');
+    setPanneEdition(null);
+    setFormPanne({
+      type_article: donnees.types[0]?.id || '',
+      libelle: '',
+      ordre: 0,
+      actif: true,
+    });
+    setErreur('');
+    setMessage('');
+  }
+
+  function modifierPanne(panne) {
+    setModePannes('panne');
+    setPanneEdition(panne.id);
+    setFormPanne({
+      type_article: panne.type_article,
+      libelle: panne.libelle || '',
+      ordre: panne.ordre ?? 0,
+      actif: Boolean(panne.actif),
+    });
+    setErreur('');
+    setMessage('');
+  }
+
+  function nouvelleSolution(panne) {
+    setModePannes('solution');
+    setSolutionEdition(null);
+    setFormSolution({
+      probleme: panne.id,
+      libelle: '',
+      type_action: 'conseil',
+      ordre: 0,
+      actif: true,
+    });
+    setErreur('');
+    setMessage('');
+  }
+
+  function modifierSolution(solution) {
+    setModePannes('solution');
+    setSolutionEdition(solution.id);
+    setFormSolution({
+      probleme: solution.probleme,
+      libelle: solution.libelle || '',
+      type_action: solution.type_action || 'conseil',
+      ordre: solution.ordre ?? 0,
+      actif: Boolean(solution.actif),
+    });
+    setErreur('');
+    setMessage('');
+  }
+
+  async function enregistrerPanne(e) {
+    e.preventDefault();
+    setErreur('');
+    setMessage('');
+    if (!formPanne.libelle.trim() || !formPanne.type_article) {
+      setErreur('Choisis le type d’article et saisis le libellé de la panne.');
+      return;
+    }
+    const donneesPanne = {
+      type_article: Number(formPanne.type_article),
+      libelle: formPanne.libelle.trim(),
+      ordre: Number(formPanne.ordre) || 0,
+      actif: Boolean(formPanne.actif),
+    };
+    try {
+      if (panneEdition !== null) {
+        await api.update('problemes', panneEdition, donneesPanne);
+        setMessage('Panne modifiée.');
+      } else {
+        await api.create('problemes', donneesPanne);
+        setMessage('Panne ajoutée au catalogue.');
+      }
+      setModePannes(null);
+      setPanneEdition(null);
+      await charger();
+    } catch (err) {
+      setErreur(err.message);
+    }
+  }
+
+  async function enregistrerSolution(e) {
+    e.preventDefault();
+    setErreur('');
+    setMessage('');
+    if (!formSolution.libelle.trim() || !formSolution.probleme) {
+      setErreur('Choisis la panne et saisis le libellé de la solution.');
+      return;
+    }
+    const donneesSolution = {
+      probleme: Number(formSolution.probleme),
+      libelle: formSolution.libelle.trim(),
+      type_action: formSolution.type_action,
+      ordre: Number(formSolution.ordre) || 0,
+      actif: Boolean(formSolution.actif),
+    };
+    try {
+      if (solutionEdition !== null) {
+        await api.update('solutions', solutionEdition, donneesSolution);
+        setMessage('Solution modifiée.');
+      } else {
+        await api.create('solutions', donneesSolution);
+        setMessage('Solution ajoutée.');
+      }
+      setModePannes(null);
+      setSolutionEdition(null);
+      await charger();
+    } catch (err) {
+      setErreur(err.message);
+    }
   }
 
   function preparerModification(element) {
@@ -146,6 +299,11 @@ export default function Referentiels() {
         marque: element.marque || '',
         caracteristique: element.caracteristique || '',
         gestion_individuelle: Boolean(element.gestion_individuelle),
+        nature: element.nature || 'materiel',
+        date_expiration: element.date_expiration || '',
+        jours_alerte: element.jours_alerte ?? 30,
+        seuil_recidive: element.seuil_recidive ?? 3,
+        fenetre_recidive_jours: element.fenetre_recidive_jours ?? 365,
       });
     }
 
@@ -189,6 +347,11 @@ export default function Referentiels() {
         marque: form.marque.trim(),
         caracteristique: form.caracteristique.trim(),
         gestion_individuelle: Boolean(form.gestion_individuelle),
+        nature: form.nature,
+        date_expiration: form.date_expiration || null,
+        jours_alerte: Number(form.jours_alerte) || 30,
+        seuil_recidive: Number(form.seuil_recidive) || 3,
+        fenetre_recidive_jours: Number(form.fenetre_recidive_jours) || 365,
       };
     }
 
@@ -258,7 +421,7 @@ export default function Referentiels() {
     <>
       <PageHeader
         titre="Référentiels"
-        sousTitre="Gestion des entités, catégories, types d’articles et fournisseurs."
+        sousTitre="Gestion des entités, catégories, types d’articles, fournisseurs et du catalogue des pannes de maintenance."
       >
         <button
           type="button"
@@ -392,6 +555,65 @@ export default function Referentiels() {
                   </select>
                 </Field>
 
+                <Field label="Nature">
+                  <select
+                    value={form.nature}
+                    onChange={(e) =>
+                      changer('nature', e.target.value)
+                    }
+                  >
+                    {Object.entries(NATURES).map(([valeur, libelle]) => (
+                      <option key={valeur} value={valeur}>
+                        {libelle}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+
+                <Field label="Date d’expiration (facultatif)">
+                  <input
+                    type="date"
+                    value={form.date_expiration}
+                    onChange={(e) =>
+                      changer('date_expiration', e.target.value)
+                    }
+                  />
+                </Field>
+
+                <Field label="Jours d’alerte avant expiration">
+                  <input
+                    type="number"
+                    min="1"
+                    max="365"
+                    value={form.jours_alerte}
+                    onChange={(e) =>
+                      changer('jours_alerte', e.target.value)
+                    }
+                  />
+                </Field>
+
+                <Field label="Seuil de récidive (occurrences)">
+                  <input
+                    type="number"
+                    min="1"
+                    value={form.seuil_recidive}
+                    onChange={(e) =>
+                      changer('seuil_recidive', e.target.value)
+                    }
+                  />
+                </Field>
+
+                <Field label="Fenêtre de récidive (jours)">
+                  <input
+                    type="number"
+                    min="1"
+                    value={form.fenetre_recidive_jours}
+                    onChange={(e) =>
+                      changer('fenetre_recidive_jours', e.target.value)
+                    }
+                  />
+                </Field>
+
                 <Field label="Marque">
                   <input
                     value={form.marque}
@@ -470,6 +692,151 @@ export default function Referentiels() {
               )}
             </div>
           </form>
+        </Card>
+      )}
+
+      {onglet === 'pannes' && peutGererCatalogue && (
+        <Card titre="Catalogue des pannes">
+          {modePannes === null && (
+            <div className="form-actions" style={{ marginTop: 0 }}>
+              <button type="button" className="btn btn-primary" onClick={nouvellePanne}>
+                Ajouter une panne
+              </button>
+            </div>
+          )}
+
+          {modePannes === 'panne' && (
+            <form onSubmit={enregistrerPanne}>
+              <div className="form-grille">
+                <Field label="Type d’article">
+                  <select
+                    required
+                    value={formPanne.type_article}
+                    onChange={(e) => changerPanne('type_article', e.target.value)}
+                  >
+                    <option value="">— Choisir un type —</option>
+                    {donnees.types.map((type) => (
+                      <option key={type.id} value={type.id}>
+                        {type.nom_type_article}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+
+                <Field label="Libellé de la panne">
+                  <input
+                    required
+                    value={formPanne.libelle}
+                    onChange={(e) => changerPanne('libelle', e.target.value)}
+                    placeholder="Ex. : batterie ne tient plus la charge"
+                  />
+                </Field>
+
+                <Field label="Ordre d’affichage">
+                  <input
+                    type="number"
+                    min="0"
+                    value={formPanne.ordre}
+                    onChange={(e) => changerPanne('ordre', e.target.value)}
+                  />
+                </Field>
+              </div>
+
+              <label className="case" style={{ marginTop: '12px' }}>
+                <input
+                  type="checkbox"
+                  checked={formPanne.actif}
+                  onChange={(e) => changerPanne('actif', e.target.checked)}
+                />
+                Panne active
+              </label>
+
+              <div className="form-actions">
+                <button type="submit" className="btn btn-primary">
+                  {panneEdition !== null ? 'Enregistrer les modifications' : 'Ajouter'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => { setModePannes(null); setPanneEdition(null); }}
+                >
+                  Annuler
+                </button>
+              </div>
+            </form>
+          )}
+
+          {modePannes === 'solution' && (
+            <form onSubmit={enregistrerSolution}>
+              <div className="form-grille">
+                <Field label="Panne concernée">
+                  <select
+                    required
+                    value={formSolution.probleme}
+                    onChange={(e) => changerSolution('probleme', e.target.value)}
+                  >
+                    <option value="">— Choisir une panne —</option>
+                    {donnees.problemes.map((panne) => (
+                      <option key={panne.id} value={panne.id}>
+                        {panne.type_article_nom} — {panne.libelle}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+
+                <Field label="Libellé de la solution">
+                  <input
+                    required
+                    value={formSolution.libelle}
+                    onChange={(e) => changerSolution('libelle', e.target.value)}
+                    placeholder="Ex. : remplacer la batterie"
+                  />
+                </Field>
+
+                <Field label="Type d’action">
+                  <select
+                    value={formSolution.type_action}
+                    onChange={(e) => changerSolution('type_action', e.target.value)}
+                  >
+                    {Object.entries(TYPES_SOLUTION).map(([valeur, libelle]) => (
+                      <option key={valeur} value={valeur}>{libelle}</option>
+                    ))}
+                  </select>
+                </Field>
+
+                <Field label="Ordre d’affichage">
+                  <input
+                    type="number"
+                    min="0"
+                    value={formSolution.ordre}
+                    onChange={(e) => changerSolution('ordre', e.target.value)}
+                  />
+                </Field>
+              </div>
+
+              <label className="case" style={{ marginTop: '12px' }}>
+                <input
+                  type="checkbox"
+                  checked={formSolution.actif}
+                  onChange={(e) => changerSolution('actif', e.target.checked)}
+                />
+                Solution active
+              </label>
+
+              <div className="form-actions">
+                <button type="submit" className="btn btn-primary">
+                  {solutionEdition !== null ? 'Enregistrer les modifications' : 'Ajouter'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => { setModePannes(null); setSolutionEdition(null); }}
+                >
+                  Annuler
+                </button>
+              </div>
+            </form>
+          )}
         </Card>
       )}
 
@@ -564,9 +931,11 @@ export default function Referentiels() {
                   <tr>
                     <th>Type</th>
                     <th>Catégorie</th>
+                    <th>Nature</th>
                     <th>Marque</th>
                     <th>Stock</th>
                     <th>Gestion</th>
+                    <th>Expiration</th>
                     {estAdmin && <th>Actions</th>}
                   </tr>
                 </thead>
@@ -576,12 +945,30 @@ export default function Referentiels() {
                     <tr key={type.id}>
                       <td>{type.nom_type_article}</td>
                       <td>{type.categorie_nom}</td>
+                      <td>{NATURES[type.nature] || type.nature}</td>
                       <td>{type.marque || '—'}</td>
                       <td>{type.quantite_stock}</td>
                       <td>
                         {type.gestion_individuelle
                           ? 'Individuelle'
                           : 'Quantité'}
+                      </td>
+                      <td>
+                        {type.date_expiration ? (
+                          <Badge
+                            ton={
+                              type.etat_expiration === 'expire'
+                                ? 'rouge'
+                                : type.etat_expiration === 'bientot'
+                                  ? 'jaune'
+                                  : 'vert'
+                            }
+                          >
+                            {libelleExpiration(type)}
+                          </Badge>
+                        ) : (
+                          '—'
+                        )}
                       </td>
 
                       {estAdmin && (
@@ -645,6 +1032,90 @@ export default function Referentiels() {
             </div>
           ) : (
             <Empty>Aucun fournisseur.</Empty>
+          )
+        )}
+
+        {onglet === 'pannes' && (
+          donnees.problemes.length > 0 ? (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Type d’article</th>
+                    <th>Panne</th>
+                    <th>Solutions proposées</th>
+                    <th>État</th>
+                    {peutGererCatalogue && <th>Actions</th>}
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {donnees.problemes.map((panne) => (
+                    <tr key={panne.id}>
+                      <td>{panne.type_article_nom}</td>
+                      <td>
+                        <strong>{panne.libelle}</strong>
+                        <div><small>Ordre : {panne.ordre}</small></div>
+                      </td>
+                      <td>
+                        {panne.solutions?.length ? (
+                          <ul className="liste-solutions">
+                            {panne.solutions.map((solution) => (
+                              <li key={solution.id}>
+                                {solution.libelle}{' '}
+                                <small>
+                                  ({TYPES_SOLUTION[solution.type_action] || solution.type_action_libelle})
+                                </small>{' '}
+                                {!solution.actif && <Badge ton="gris">Inactive</Badge>}
+                                {peutGererCatalogue && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    style={{ marginLeft: '0.4rem' }}
+                                    onClick={() => modifierSolution(solution)}
+                                  >
+                                    Modifier
+                                  </button>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <small>Aucune solution.</small>
+                        )}
+                      </td>
+                      <td>
+                        <Badge ton={panne.actif ? 'vert' : 'gris'}>
+                          {panne.actif ? 'Active' : 'Inactive'}
+                        </Badge>
+                      </td>
+
+                      {peutGererCatalogue && (
+                        <td>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => modifierPanne(panne)}
+                          >
+                            Modifier
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ marginLeft: '0.35rem' }}
+                            onClick={() => nouvelleSolution(panne)}
+                          >
+                            + Solution
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <Empty>Aucune panne référencée.</Empty>
           )
         )}
       </Card>

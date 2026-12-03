@@ -16,9 +16,13 @@ router.register('lignes-bsortie', views.LigneBSortieViewSet)
 router.register('interventions', views.IntervientViewSet)
 router.register('sorties', views.SortieViewSet)
 router.register('mouvements', views.MouvementViewSet)
+router.register('reparations', views.ReparationViewSet)
+router.register('problemes', views.ProblemeReparationViewSet)
+router.register('solutions', views.SolutionReparationViewSet)
 router.register('utilisateurs', views.UtilisateurViewSet, basename='utilisateur')
 
 urlpatterns = [
+    path('mon-stock/', views.MonStockView.as_view()),
     path('auth/me/', auth_api.me),
     path('auth/login/', auth_api.login_view),
     path('auth/logout/', auth_api.logout_view),

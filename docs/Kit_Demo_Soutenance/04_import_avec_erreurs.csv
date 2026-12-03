@@ -1,0 +1,11 @@
+type_article;ref_article;qr_code;num_serie;quantite
+Ordinateur quantique;ORD-X-01;;;1
+Ordinateur portable HP;;;;1
+Ordinateur portable HP;PC-ERR-01;QR-ERR-01;;2
+Ordinateur portable HP;PC-DUP-01;QR-DUP-01;;1
+Ordinateur portable HP;PC-DUP-01;;;1
+Ordinateur portable HP;;QR-DUP-01;;1
+Cartouche toner HP;REF-CART-01;;;5
+Cartouche toner HP;;;;0
+Ordinateur portable HP;ENT-2026-001-10-001;;;1
+Imprimante HP LaserJet;IMP-ERR-01;;SN-ERR-01;1

@@ -1,14 +1,25 @@
 import { useMemo, useState } from 'react';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
-import { Alert, Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
-import { fmtDate } from '../lib/format';
+import { Alert, Badge, Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
+import { fmtDate, libelleExpiration, STATUTS_ARTICLE } from '../lib/format';
 import { useLoad } from '../lib/hooks';
+
+const TON_STATUT = { en_stock: 'vert', sorti: 'marine', en_reparation: 'jaune', hors_service: 'rouge' };
+const TON_EXPIRATION = { expire: 'rouge', bientot: 'jaune', ok: 'vert' };
+
+function libelleExpirationArticle(article) {
+  return libelleExpiration({
+    date_expiration: article.date_expiration_effective,
+    jours_restants: article.jours_restants,
+  });
+}
 
 // Exemplaires physiques (types suivis individuellement). Lecture seule : un article naît d'une entrée.
 export default function Articles() {
   const { user } = useAuth();
   const [typeId, setTypeId] = useState('');
+  const [statut, setStatut] = useState('');
   const [recherche, setRecherche] = useState('');
 
   // États pour la modale d'historique de l'article sélectionné et le filtre par année
@@ -18,12 +29,19 @@ export default function Articles() {
   const [anneeFiltre, setAnneeFiltre] = useState('toutes'); // 'toutes' ou une année spécifique (ex: '2026')
 
   const { data: types } = useLoad(() => api.list('types-article', { gestion_individuelle: 'true' }), []);
-  const { data, loading, error, reload } = useLoad(() => api.list('articles', { type_article: typeId }), [typeId]);
+  const { data, loading, error, reload } = useLoad(
+    () => api.list('articles', { type_article: typeId, statut }),
+    [typeId, statut],
+  );
 
   const lignes = useMemo(() => {
     const q = recherche.trim().toLowerCase();
     return (data || []).filter(
-      (a) => !q || `${a.ref_article} ${a.num_serie || ''} ${a.qr_code || ''}`.toLowerCase().includes(q),
+      (a) =>
+        !q ||
+        `${a.ref_article} ${a.num_serie || ''} ${a.cle_licence || ''} ${a.qr_code || ''} ${a.entite_actuelle_nom || ''}`
+          .toLowerCase()
+          .includes(q),
     );
   }, [data, recherche]);
 
@@ -109,9 +127,31 @@ export default function Articles() {
             <hr style={{ margin: '1rem 0' }} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1.5rem', fontSize: '0.9rem' }}>
               <p><strong>Type d'article :</strong> {articleSelectionne.type_article_nom || '—'}</p>
-              <p><strong>Marque :</strong> {articleSelectionne.marque || '—'}</p>
+              <p>
+                <strong>Statut :</strong>{' '}
+                <Badge ton={TON_STATUT[articleSelectionne.statut] || 'gris'}>
+                  {STATUTS_ARTICLE[articleSelectionne.statut] || articleSelectionne.statut_libelle || articleSelectionne.statut}
+                </Badge>
+              </p>
               <p><strong>N° de série :</strong> {articleSelectionne.num_serie || '—'}</p>
+              <p><strong>Clé de licence :</strong> {articleSelectionne.cle_licence || '—'}</p>
+              <p>
+                <strong>Expiration :</strong>{' '}
+                {articleSelectionne.date_expiration_effective ? (
+                  <>
+                    <Badge ton={TON_EXPIRATION[articleSelectionne.etat_expiration] || 'gris'}>
+                      {libelleExpirationArticle(articleSelectionne)}
+                    </Badge>
+                    <small>
+                      {articleSelectionne.date_expiration_source === 'article'
+                        ? ' date propre à cet exemplaire'
+                        : ' date héritée du type'}
+                    </small>
+                  </>
+                ) : '—'}
+              </p>
               <p><strong>Code QR :</strong> {articleSelectionne.qr_code || '—'}</p>
+              <p><strong>Détenteur :</strong> {articleSelectionne.entite_actuelle_nom || 'CAME'}</p>
             </div>
 
             <h3 style={{ marginTop: '1.5rem' }}>Mouvements et traçabilité</h3>
@@ -120,7 +160,7 @@ export default function Articles() {
             ) : historiqueArticle.length === 0 ? (
               <div style={{ background: '#f8fafc', padding: '1rem', borderRadius: '6px', marginTop: '0.5rem' }}>
                 <p style={{ fontSize: '0.9rem', color: '#0369a1', margin: 0 }}>
-                  📦 Cet article est actuellement <strong>en stock</strong> (aucun mouvement de sortie enregistré).
+                  📦 Cet article est actuellement <strong>{STATUTS_ARTICLE[articleSelectionne.statut] || 'sans mouvement'}</strong> (aucun mouvement enregistré).
                 </p>
               </div>
             ) : historiqueFiltre.length === 0 ? (
@@ -173,8 +213,16 @@ export default function Articles() {
               ))}
             </select>
           </Field>
+          <Field label="Statut">
+            <select value={statut} onChange={(e) => setStatut(e.target.value)}>
+              <option value="">Tous</option>
+              {Object.entries(STATUTS_ARTICLE).map(([valeur, libelle]) => (
+                <option key={valeur} value={valeur}>{libelle}</option>
+              ))}
+            </select>
+          </Field>
           <Field label="Rechercher">
-            <input value={recherche} onChange={(e) => setRecherche(e.target.value)} placeholder="Référence, n° de série, QR…" />
+            <input value={recherche} onChange={(e) => setRecherche(e.target.value)} placeholder="Référence, n° de série, clé, QR, entité…" />
           </Field>
         </div>
 
@@ -190,10 +238,13 @@ export default function Articles() {
               <thead>
                 <tr>
                   <th>Référence</th>
-                  <th>N° de série</th>
-                  <th>QR code</th>
                   <th>Type</th>
-                  <th>Marque</th>
+                  <th>N° de série</th>
+                  <th>Clé de licence</th>
+                  <th>Expiration</th>
+                  <th>Statut</th>
+                  <th>Détenteur</th>
+                  <th>QR code</th>
                 </tr>
               </thead>
               <tbody>
@@ -209,10 +260,31 @@ export default function Articles() {
                         {a.ref_article}
                       </button>
                     </td>
-                    <td>{a.num_serie || '—'}</td>
-                    <td>{a.qr_code || '—'}</td>
                     <td>{a.type_article_nom}</td>
-                    <td>{a.marque || '—'}</td>
+                    <td>{a.num_serie || '—'}</td>
+                    <td>{a.cle_licence || '—'}</td>
+                    <td>
+                      {a.date_expiration_effective ? (
+                        <span
+                          title={
+                            a.date_expiration_source === 'article'
+                              ? 'Date propre à cet exemplaire'
+                              : 'Date héritée du type d’article'
+                          }
+                        >
+                          <Badge ton={TON_EXPIRATION[a.etat_expiration] || 'gris'}>
+                            {libelleExpirationArticle(a)}
+                          </Badge>
+                        </span>
+                      ) : '—'}
+                    </td>
+                    <td>
+                      <Badge ton={TON_STATUT[a.statut] || 'gris'}>
+                        {STATUTS_ARTICLE[a.statut] || a.statut_libelle || a.statut}
+                      </Badge>
+                    </td>
+                    <td>{a.entite_actuelle_nom || 'CAME'}</td>
+                    <td>{a.qr_code || '—'}</td>
                   </tr>
                 ))}
               </tbody>

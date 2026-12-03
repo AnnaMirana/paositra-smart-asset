@@ -9,6 +9,8 @@ import Dashboard from './pages/Dashboard';
 import Entrees from './pages/Entrees';
 import Login from './pages/Login';
 import ChangerMotDePasse from './pages/ChangerMotDePasse';
+import Maintenance from './pages/Maintenance';
+import MonStock from './pages/MonStock';
 import Mouvements from './pages/Mouvements';
 import Referentiels from './pages/Referentiels';
 import Stock from './pages/Stock';
@@ -38,8 +40,17 @@ function Contenu() {
         <Route index element={<Dashboard />} />
         <Route path="bons-sortie" element={<BonsSortie />} />
         <Route path="entrees" element={<Entrees />} />
-        <Route path="stock" element={<Stock />} />
+        <Route
+          path="stock"
+          element={
+            user && user.role === 'demandeur' && !user.is_superuser
+              ? <Navigate to="/mon-stock" replace />
+              : <Stock />
+          }
+        />
+        <Route path="mon-stock" element={<MonStock />} />
         <Route path="articles" element={<Articles />} />
+        <Route path="maintenance" element={<Maintenance />} />
         <Route path="mouvements" element={<Mouvements />} />
         <Route path="referentiels" element={<Referentiels />} />
         <Route

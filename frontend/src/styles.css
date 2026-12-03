@@ -365,6 +365,47 @@ input[type='checkbox'] {
   margin-top: 16px;
   flex-wrap: wrap;
 }
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.grille-cartes {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+}
+.sous-carte {
+  border: 1px solid var(--bord);
+  border-radius: var(--rayon);
+  padding: 14px 16px;
+  background: var(--bleu-50);
+}
+.entete-carte {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sous-titre {
+  color: var(--texte-doux);
+  font-size: 0.85rem;
+  margin-top: 4px;
+}
+.texte-carte {
+  margin: 10px 0 0;
+  font-size: 0.9rem;
+}
+.bloc-analyse {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--bord);
+  font-size: 0.9rem;
+}
+.liste-solutions {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
 .case {
   display: flex;
   align-items: center;

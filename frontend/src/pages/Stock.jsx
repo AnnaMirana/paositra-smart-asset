@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { api } from '../api';
-import { Badge, Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
+import { Alert, Badge, Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
+import { libelleExpiration, NATURES } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 
 // Pour chaque type : stock physique (en rayon au CAME), stock réservé par les bons autorisés ou validés
@@ -27,6 +28,9 @@ export default function Stock() {
   if (error && !data) return <ErreurChargement erreur={error} onRetry={reload} />;
 
   const categories = [...new Set(data.map((t) => t.categorie_nom))].sort();
+  const alertes = data.filter(
+    (t) => t.date_expiration && t.etat_expiration && t.etat_expiration !== 'ok',
+  );
 
   return (
     <>
@@ -40,6 +44,15 @@ export default function Stock() {
           Actualiser
         </button>
       </PageHeader>
+
+      {alertes.length > 0 && (
+        <Alert type="attention">
+          {alertes.length} type(s) d’article à renouveler :{' '}
+          {alertes
+            .map((t) => `${t.nom_type_article} (${libelleExpiration(t)})`)
+            .join(' — ')}
+        </Alert>
+      )}
 
       <Card>
         <div className="filtres">
@@ -64,8 +77,10 @@ export default function Stock() {
                 <tr>
                   <th>Catégorie</th>
                   <th>Type</th>
+                  <th>Nature</th>
                   <th>Marque</th>
                   <th>Suivi</th>
+                  <th>Expiration</th>
                   <th className="num">Stock physique</th>
                   <th className="num">Réservé</th>
                   <th className="num">Disponible à l’autorisation</th>
@@ -78,8 +93,26 @@ export default function Stock() {
                     <td>
                       <strong>{t.nom_type_article}</strong>
                     </td>
+                    <td>{NATURES[t.nature] || t.nature}</td>
                     <td>{t.marque || '—'}</td>
                     <td>{t.gestion_individuelle ? 'Individuel' : 'Par quantité'}</td>
+                    <td>
+                      {t.date_expiration ? (
+                        <Badge
+                          ton={
+                            t.etat_expiration === 'expire'
+                              ? 'rouge'
+                              : t.etat_expiration === 'bientot'
+                                ? 'jaune'
+                                : 'vert'
+                          }
+                        >
+                          {libelleExpiration(t)}
+                        </Badge>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
                     <td className="num">{t.quantite_stock}</td>
                     <td className="num">{t.quantite_reservee}</td>
                     <td className="num">

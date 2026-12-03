@@ -6,6 +6,7 @@ logger = logging.getLogger(__name__)
 
 from rest_framework import serializers
 
+from .emails import envoyer_email
 from .models import (
     Article,
     BonSortie,
@@ -17,6 +18,9 @@ from .models import (
     LigneBSortie,
     LigneEntree,
     Mouvement,
+    ProblemeReparation,
+    Reparation,
+    SolutionReparation,
     Sortie,
     TypeArticle,
     Utilisateur,
@@ -73,24 +77,49 @@ class TypeArticleSerializer(serializers.ModelSerializer):
     categorie_nom = serializers.CharField(
         source='categorie.nom_categorie', read_only=True
     )
+    nature_libelle = serializers.CharField(
+        source='get_nature_display', read_only=True
+    )
     stock_physique = serializers.IntegerField(
         source='quantite_stock', read_only=True
     )
     stock_reserve = serializers.SerializerMethodField()
     stock_disponible_pour_autorisation = serializers.SerializerMethodField()
+    jours_restants = serializers.SerializerMethodField()
+    etat_expiration = serializers.SerializerMethodField()
 
     class Meta:
         model = TypeArticle
         fields = [
             'id', 'nom_type_article', 'categorie', 'categorie_nom',
             'marque', 'caracteristique', 'gestion_individuelle',
+            'nature', 'nature_libelle', 'date_expiration', 'jours_alerte',
+            'jours_restants', 'etat_expiration',
+            'seuil_recidive', 'fenetre_recidive_jours',
             'quantite_stock', 'stock_physique', 'stock_reserve',
             'stock_disponible_pour_autorisation',
         ]
         read_only_fields = [
             'quantite_stock', 'stock_physique', 'stock_reserve',
-            'stock_disponible_pour_autorisation',
+            'stock_disponible_pour_autorisation', 'jours_restants', 'etat_expiration',
         ]
+
+    def to_representation(self, instance):
+        donnees = super().to_representation(instance)
+        request = self.context.get('request')
+        utilisateur = getattr(request, 'user', None)
+        est_demandeur = (
+            utilisateur
+            and getattr(utilisateur, 'role', None) == 'demandeur'
+            and not utilisateur.is_superuser
+        )
+        if est_demandeur:
+            for champ in (
+                'quantite_stock', 'stock_physique', 'stock_reserve',
+                'stock_disponible_pour_autorisation',
+            ):
+                donnees.pop(champ, None)
+        return donnees
 
     def get_stock_reserve(self, obj):
         from . import services
@@ -100,6 +129,23 @@ class TypeArticleSerializer(serializers.ModelSerializer):
         from . import services
         return services.stock_disponible_pour_autorisation(obj)
 
+    def get_jours_restants(self, obj):
+        if not obj.date_expiration:
+            return None
+        from django.utils import timezone
+        return (obj.date_expiration - timezone.localdate()).days
+
+    def get_etat_expiration(self, obj):
+        if not obj.date_expiration:
+            return None
+        from django.utils import timezone
+        jours = (obj.date_expiration - timezone.localdate()).days
+        if jours < 0:
+            return 'expire'
+        if jours <= obj.jours_alerte:
+            return 'bientot'
+        return 'ok'
+
 
 class ArticleSerializer(serializers.ModelSerializer):
     type_article_nom = serializers.CharField(
@@ -108,14 +154,61 @@ class ArticleSerializer(serializers.ModelSerializer):
     categorie_nom = serializers.CharField(
         source='type_article.categorie.nom_categorie', read_only=True
     )
+    statut_libelle = serializers.CharField(
+        source='get_statut_display', read_only=True
+    )
+    entite_actuelle_nom = serializers.CharField(
+        source='entite_actuelle.nom_entite', read_only=True, allow_null=True
+    )
+    gestion_individuelle = serializers.BooleanField(
+        source='type_article.gestion_individuelle', read_only=True
+    )
+    date_expiration_effective = serializers.SerializerMethodField()
+    date_expiration_source = serializers.SerializerMethodField()
+    jours_alerte = serializers.IntegerField(
+        source='type_article.jours_alerte', read_only=True
+    )
+    jours_restants = serializers.SerializerMethodField()
+    etat_expiration = serializers.SerializerMethodField()
 
     class Meta:
         model = Article
         fields = [
-            'id', 'ref_article', 'qr_code', 'num_serie',
+            'id', 'ref_article', 'qr_code', 'num_serie', 'cle_licence',
+            'date_expiration', 'date_expiration_effective', 'date_expiration_source',
+            'jours_alerte', 'jours_restants', 'etat_expiration',
+            'statut', 'statut_libelle', 'entite_actuelle', 'entite_actuelle_nom',
             'type_article', 'type_article_nom', 'categorie_nom',
-            'ligne_entree',
+            'gestion_individuelle', 'ligne_entree',
         ]
+
+    def get_date_expiration_effective(self, obj):
+        date_expiration = obj.date_expiration_effective
+        return date_expiration.isoformat() if date_expiration else None
+
+    def get_date_expiration_source(self, obj):
+        if obj.date_expiration:
+            return 'article'
+        if obj.type_article.date_expiration:
+            return 'type'
+        return None
+
+    def get_jours_restants(self, obj):
+        date_expiration = obj.date_expiration_effective
+        if not date_expiration:
+            return None
+        from django.utils import timezone
+        return (date_expiration - timezone.localdate()).days
+
+    def get_etat_expiration(self, obj):
+        jours = self.get_jours_restants(obj)
+        if jours is None:
+            return None
+        if jours < 0:
+            return 'expire'
+        if jours <= obj.type_article.jours_alerte:
+            return 'bientot'
+        return 'ok'
 
 
 # ---------------------------------------------------------------------------
@@ -126,10 +219,16 @@ class LigneEntreeSerializer(serializers.ModelSerializer):
     type_article_nom = serializers.CharField(
         source='type_article.nom_type_article', read_only=True
     )
+    gestion_individuelle = serializers.BooleanField(
+        source='type_article.gestion_individuelle', read_only=True
+    )
 
     class Meta:
         model = LigneEntree
-        fields = ['id', 'quantite', 'type_article', 'type_article_nom']
+        fields = [
+            'id', 'quantite', 'quantite_recue', 'type_article',
+            'type_article_nom', 'gestion_individuelle',
+        ]
 
 
 class LigneEntreeInputSerializer(serializers.Serializer):
@@ -139,24 +238,97 @@ class LigneEntreeInputSerializer(serializers.Serializer):
     quantite = serializers.IntegerField(min_value=1)
 
 
+class ReceptionArticleInputSerializer(serializers.Serializer):
+    ref_article = serializers.CharField(
+        max_length=150, required=False, allow_blank=True
+    )
+    qr_code = serializers.CharField(
+        max_length=255, required=False, allow_blank=True
+    )
+    num_serie = serializers.CharField(
+        max_length=150, required=False, allow_blank=True
+    )
+
+    def validate(self, attrs):
+        reference = (attrs.get('ref_article') or '').strip()
+        qr_code = (attrs.get('qr_code') or '').strip()
+        if not reference and not qr_code:
+            raise serializers.ValidationError(
+                "Indiquez au moins la référence ou le code QR de l'article."
+            )
+        return attrs
+
+
+class ReceptionLigneInputSerializer(serializers.Serializer):
+    ligne = serializers.IntegerField(min_value=1)
+    quantite_recue = serializers.IntegerField(min_value=0)
+    articles = ReceptionArticleInputSerializer(many=True, required=False, default=list)
+
+
+class ReceptionEntreeInputSerializer(serializers.Serializer):
+    receptions = ReceptionLigneInputSerializer(many=True)
+
+    def validate(self, attrs):
+        ids = [item['ligne'] for item in attrs['receptions']]
+        if len(ids) != len(set(ids)):
+            raise serializers.ValidationError(
+                "Chaque ligne de l'entrée ne doit apparaître qu'une seule fois."
+            )
+        return attrs
+
+
 class EntreeSerializer(serializers.ModelSerializer):
     lignes = LigneEntreeSerializer(many=True, read_only=True)
     fournisseur_nom = serializers.CharField(
         source='fournisseur.nom_fournisseur', read_only=True
     )
     utilisateur_nom = serializers.SerializerMethodField()
+    statut_libelle = serializers.CharField(
+        source='get_statut_display', read_only=True
+    )
+    reception_confirmee_par_nom = serializers.SerializerMethodField()
+    document_fichier_url = serializers.SerializerMethodField()
+    reception_partielle = serializers.SerializerMethodField()
 
     def get_utilisateur_nom(self, obj):
         return obj.utilisateur.get_full_name().strip() or obj.utilisateur.username
 
+    def get_reception_confirmee_par_nom(self, obj):
+        if not obj.reception_confirmee_par:
+            return None
+        return (
+            obj.reception_confirmee_par.get_full_name().strip()
+            or obj.reception_confirmee_par.username
+        )
+
+    def get_document_fichier_url(self, obj):
+        if not obj.document_fichier:
+            return None
+        request = self.context.get('request')
+        url = obj.document_fichier.url
+        return request.build_absolute_uri(url) if request else url
+
+    def get_reception_partielle(self, obj):
+        if obj.statut != 'receptionnee':
+            return False
+        return any(
+            (ligne.quantite_recue or 0) < ligne.quantite
+            for ligne in obj.lignes.all()
+        )
+
     class Meta:
         model = Entree
         fields = [
-            'id', 'date_entree', 'ref_entree', 'origine',
+            'id', 'date_entree', 'ref_entree', 'origine', 'statut', 'statut_libelle',
+            'reception_confirmee_par', 'reception_confirmee_par_nom',
+            'reception_confirmee_le', 'reception_partielle',
             'fournisseur', 'fournisseur_nom', 'document',
-            'document_fichier', 'utilisateur', 'utilisateur_nom', 'lignes',
+            'document_fichier', 'document_fichier_url', 'utilisateur', 'utilisateur_nom', 'lignes',
         ]
-        read_only_fields = ['id', 'utilisateur', 'lignes']
+        read_only_fields = [
+            'id', 'utilisateur', 'lignes', 'statut', 'reception_confirmee_par',
+            'reception_confirmee_le',
+        ]
 
     def validate(self, attrs):
         origine = attrs.get('origine', getattr(self.instance, 'origine', None))
@@ -165,6 +337,28 @@ class EntreeSerializer(serializers.ModelSerializer):
             getattr(self.instance, 'fournisseur', None)
         )
         if origine == 'achat' and fournisseur is None:
+            raise serializers.ValidationError({
+                'fournisseur': "Un fournisseur est obligatoire pour un achat."
+            })
+        return attrs
+
+
+class ImportEntreeCSVInputSerializer(serializers.Serializer):
+    ref_entree = serializers.CharField(max_length=100)
+    date_entree = serializers.DateField()
+    origine = serializers.ChoiceField(choices=Entree.ORIGINE_CHOICES)
+    fournisseur = serializers.PrimaryKeyRelatedField(
+        queryset=Fournisseur.objects.all(), required=False, allow_null=True
+    )
+
+    def validate_ref_entree(self, valeur):
+        valeur = valeur.strip()
+        if Entree.objects.filter(ref_entree=valeur).exists():
+            raise serializers.ValidationError("Cette référence d'entrée existe déjà.")
+        return valeur
+
+    def validate(self, attrs):
+        if attrs['origine'] == 'achat' and not attrs.get('fournisseur'):
             raise serializers.ValidationError({
                 'fournisseur': "Un fournisseur est obligatoire pour un achat."
             })
@@ -223,6 +417,9 @@ class BonSortieSerializer(serializers.ModelSerializer):
         source='get_autorite_choisie_display', read_only=True, allow_null=True
     )
     autorite_choisie_par_nom = serializers.SerializerMethodField()
+    cloture_par_nom = serializers.SerializerMethodField()
+    preuves_manquantes = serializers.SerializerMethodField()
+    document_fichier_url = serializers.SerializerMethodField()
 
     def get_autorite_choisie_par_nom(self, obj):
         if not obj.autorite_choisie_par:
@@ -232,37 +429,73 @@ class BonSortieSerializer(serializers.ModelSerializer):
     def get_utilisateur_nom(self, obj):
         return obj.utilisateur.get_full_name().strip() or obj.utilisateur.username
 
+    def get_cloture_par_nom(self, obj):
+        if not obj.cloture_par:
+            return None
+        return obj.cloture_par.get_full_name().strip() or obj.cloture_par.username
+
+    def get_preuves_manquantes(self, obj):
+        return [
+            sortie.ref_sortie for sortie in obj.sorties.all()
+            if not sortie.document_livraison
+        ]
+
+    def get_document_fichier_url(self, obj):
+        if not obj.document_fichier:
+            return None
+        request = self.context.get('request')
+        url = obj.document_fichier.url
+        return request.build_absolute_uri(url) if request else url
+
     class Meta:
         model = BonSortie
         fields = [
             'id', 'reference_bs', 'date_bs', 'statut', 'statut_libelle',
-            'document', 'document_fichier', 'entite', 'entite_nom',
+            'document', 'document_fichier', 'document_fichier_url',
+            'entite', 'entite_nom',
             'utilisateur', 'utilisateur_nom', 'lignes',
             'autorite_choisie', 'autorite_choisie_libelle',
             'autorite_choisie_par', 'autorite_choisie_par_nom', 'autorite_choisie_le',
+            'motif_cloture', 'cloture_par', 'cloture_par_nom', 'cloture_le',
+            'preuves_manquantes',
         ]
         read_only_fields = [
             'id', 'statut', 'utilisateur', 'lignes', 'autorite_choisie',
             'autorite_choisie_par', 'autorite_choisie_le',
+            'motif_cloture', 'cloture_par', 'cloture_par_nom', 'cloture_le',
         ]
 
 
 class IntervientSerializer(serializers.ModelSerializer):
-    utilisateur_nom = serializers.CharField(
-        source='utilisateur.get_full_name', read_only=True
-    )
+    utilisateur_nom = serializers.SerializerMethodField()
     role_intervention_libelle = serializers.CharField(
         source='get_role_intervention_display', read_only=True
+    )
+    bon_sortie = serializers.IntegerField(
+        source='ligne_bsortie.bon_sortie_id', read_only=True
+    )
+    bon_reference = serializers.CharField(
+        source='ligne_bsortie.bon_sortie.reference_bs', read_only=True
+    )
+    article_nom = serializers.CharField(
+        source='ligne_bsortie.type_article.nom_type_article', read_only=True
+    )
+    quantite_demandee = serializers.IntegerField(
+        source='ligne_bsortie.quantite_demandee', read_only=True
     )
 
     class Meta:
         model = Intervient
         fields = [
-            'id', 'ligne_bsortie', 'utilisateur', 'utilisateur_nom',
+            'id', 'ligne_bsortie', 'bon_sortie', 'bon_reference', 'article_nom',
+            'quantite_demandee', 'utilisateur', 'utilisateur_nom',
             'role_intervention', 'role_intervention_libelle',
             'date_intervention', 'quantite_decidee', 'motif',
         ]
         read_only_fields = fields
+
+    def get_utilisateur_nom(self, obj):
+        return obj.utilisateur.get_full_name().strip() or obj.utilisateur.username
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +505,7 @@ class IntervientSerializer(serializers.ModelSerializer):
 class LivraisonLigneInputSerializer(serializers.Serializer):
     ligne_bsortie = serializers.IntegerField(min_value=1)
     quantite_livree = serializers.IntegerField(min_value=0)
+    articles_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list)
 
 
 class SortieInputSerializer(serializers.Serializer):
@@ -280,9 +514,6 @@ class SortieInputSerializer(serializers.Serializer):
     )
     date_sortie = serializers.DateField()
     livraisons = LivraisonLigneInputSerializer(many=True, required=False)
-    document_livraison = serializers.FileField(
-        required=False, allow_null=True
-    )
 
     def to_internal_value(self, data):
         # En multipart/form-data, la liste des livraisons arrive souvent
@@ -303,24 +534,20 @@ class SortieInputSerializer(serializers.Serializer):
                 })
         return super().to_internal_value(data)
 
-    def validate_document_livraison(self, value):
-        verifier_document(value)
-        return value
-
-
 class SortieSerializer(serializers.ModelSerializer):
     bon_sortie_reference = serializers.CharField(
         source='bon_sortie.reference_bs', read_only=True
     )
     lignes = serializers.SerializerMethodField()
     articles_refs = serializers.SerializerMethodField()
+    document_livraison_present = serializers.SerializerMethodField()
 
     class Meta:
         model = Sortie
         fields = [
             'id', 'date_sortie', 'ref_sortie', 'quantite',
             'bon_sortie', 'bon_sortie_reference',
-            'document_livraison', 'lignes', 'articles', 'articles_refs',
+            'document_livraison', 'document_livraison_present', 'lignes', 'articles', 'articles_refs',
         ]
         read_only_fields = fields
 
@@ -339,6 +566,9 @@ class SortieSerializer(serializers.ModelSerializer):
     def get_articles_refs(self, obj):
         return list(obj.articles.values_list('ref_article', flat=True))
 
+    def get_document_livraison_present(self, obj):
+        return bool(obj.document_livraison)
+
 
 class MouvementSerializer(serializers.ModelSerializer):
     article_ref = serializers.CharField(
@@ -352,6 +582,34 @@ class MouvementSerializer(serializers.ModelSerializer):
         allow_null=True
     )
     utilisateur_nom = serializers.SerializerMethodField()
+    sortie_id = serializers.SerializerMethodField()
+    sortie_ref = serializers.SerializerMethodField()
+    preuve_disponible = serializers.SerializerMethodField()
+    cible = serializers.SerializerMethodField()
+
+    def get_cible(self, obj):
+        if obj.article_id:
+            return obj.article.ref_article
+        if obj.type_article_id:
+            return obj.type_article.nom_type_article
+        return None
+
+    def _sortie_associee(self, obj):
+        if not obj.operation_ref:
+            return None
+        return Sortie.objects.filter(ref_sortie=obj.operation_ref).only('id', 'ref_sortie', 'document_livraison').first()
+
+    def get_sortie_id(self, obj):
+        sortie = self._sortie_associee(obj)
+        return sortie.id if sortie else None
+
+    def get_sortie_ref(self, obj):
+        sortie = self._sortie_associee(obj)
+        return sortie.ref_sortie if sortie else None
+
+    def get_preuve_disponible(self, obj):
+        sortie = self._sortie_associee(obj)
+        return bool(sortie and sortie.document_livraison)
 
     def get_utilisateur_nom(self, obj):
         nom_snapshot = (obj.utilisateur_nom_saisi or '').strip()
@@ -365,17 +623,216 @@ class MouvementSerializer(serializers.ModelSerializer):
         read_only=True,
         allow_null=True
     )
+    type_mouvement_libelle = serializers.CharField(
+        source='get_type_mouvement_display', read_only=True
+    )
 
     class Meta:
         model = Mouvement
         fields = [
-            'id', 'date_mouvement', 'type_mouvement',
-            'article', 'article_ref', 'type_article', 'type_article_nom',
+            'id', 'date_mouvement', 'type_mouvement', 'type_mouvement_libelle',
+            'article', 'article_ref', 'type_article', 'type_article_nom', 'cible',
             'quantite', 'utilisateur', 'utilisateur_nom_saisi',
             'utilisateur_nom', 'utilisateur_role_saisi', 'operation_ref', 'entite',
-            'entite_nom',
+            'entite_nom', 'sortie_id', 'sortie_ref', 'preuve_disponible',
         ]
         read_only_fields = fields
+
+
+# ---------------------------------------------------------------------------
+# Réparations
+# ---------------------------------------------------------------------------
+
+class ProblemeLegerSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProblemeReparation
+        fields = ['id', 'libelle']
+
+
+class SolutionReparationSerializer(serializers.ModelSerializer):
+    type_action_libelle = serializers.CharField(
+        source='get_type_action_display', read_only=True
+    )
+    probleme_libelle = serializers.CharField(
+        source='probleme.libelle', read_only=True
+    )
+
+    class Meta:
+        model = SolutionReparation
+        fields = [
+            'id', 'probleme', 'probleme_libelle', 'libelle',
+            'type_action', 'type_action_libelle', 'ordre', 'actif',
+        ]
+
+
+class ProblemeReparationSerializer(serializers.ModelSerializer):
+    type_article_nom = serializers.CharField(
+        source='type_article.nom_type_article', read_only=True
+    )
+    solutions = SolutionReparationSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = ProblemeReparation
+        fields = [
+            'id', 'type_article', 'type_article_nom', 'libelle',
+            'ordre', 'actif', 'solutions',
+        ]
+
+
+class ReparationSerializer(serializers.ModelSerializer):
+    article_ref = serializers.CharField(source='article.ref_article', read_only=True)
+    type_article_nom = serializers.CharField(
+        source='article.type_article.nom_type_article', read_only=True
+    )
+    etat_libelle = serializers.CharField(source='get_etat_display', read_only=True)
+    envoyee_par_nom = serializers.SerializerMethodField()
+    terminee_par_nom = serializers.SerializerMethodField()
+    remise_par_nom = serializers.SerializerMethodField()
+    entite_origine_nom = serializers.CharField(
+        source='entite_origine.nom_entite', read_only=True, allow_null=True
+    )
+    restituee_par_nom = serializers.SerializerMethodField()
+    document_fichier_url = serializers.SerializerMethodField()
+    document_televerse_par_nom = serializers.SerializerMethodField()
+    document_present = serializers.SerializerMethodField()
+    problemes_signales = ProblemeLegerSerializer(many=True, read_only=True)
+    probleme_constate_libelle = serializers.CharField(
+        source='probleme_constate.libelle', read_only=True, allow_null=True
+    )
+    solution_proposee_libelle = serializers.CharField(
+        source='solution_proposee.libelle', read_only=True, allow_null=True
+    )
+    diagnostic_libelle = serializers.CharField(
+        source='get_diagnostic_confirme_display', read_only=True
+    )
+    decision_libelle = serializers.CharField(
+        source='get_decision_display', read_only=True
+    )
+    decision_partagee_par_nom = serializers.SerializerMethodField()
+    analyse = serializers.SerializerMethodField()
+
+    def _nom(self, utilisateur):
+        if not utilisateur:
+            return None
+        return utilisateur.get_full_name().strip() or utilisateur.username
+
+    def get_document_fichier_url(self, obj):
+        if not obj.document_fichier:
+            return None
+        request = self.context.get('request')
+        url = obj.document_fichier.url
+        return request.build_absolute_uri(url) if request else url
+
+    def get_document_present(self, obj):
+        return bool(obj.document_fichier)
+
+    def get_document_televerse_par_nom(self, obj):
+        return self._nom(obj.document_televerse_par)
+
+    def get_envoyee_par_nom(self, obj):
+        return self._nom(obj.envoyee_par)
+
+    def get_terminee_par_nom(self, obj):
+        return self._nom(obj.terminee_par)
+
+    def get_remise_par_nom(self, obj):
+        return self._nom(obj.remise_par)
+
+    def get_restituee_par_nom(self, obj):
+        return self._nom(obj.restituee_par)
+
+    def get_decision_partagee_par_nom(self, obj):
+        return self._nom(obj.decision_partagee_par)
+
+    def _peut_voir_decision(self):
+        request = self.context.get('request')
+        utilisateur = getattr(request, 'user', None)
+        if not utilisateur or not utilisateur.is_authenticated:
+            return False
+        return bool(
+            utilisateur.is_superuser
+            or getattr(utilisateur, 'role', '') in ('agent_maintenance', 'admin')
+        )
+
+    def get_analyse(self, obj):
+        if obj.etat != 'en_cours':
+            return None
+        from . import services
+        return services.analyser_reparation(obj)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Décision non partagée : visible uniquement par la maintenance.
+        if not instance.decision_partagee and not self._peut_voir_decision():
+            for champ in (
+                'decision', 'decision_libelle', 'decision_raisons',
+                'date_partage_decision', 'decision_partagee_par',
+                'decision_partagee_par_nom',
+            ):
+                data[champ] = None
+        return data
+
+    class Meta:
+        model = Reparation
+        fields = [
+            'id', 'ref_reparation', 'article', 'article_ref', 'type_article_nom',
+            'entite_origine', 'entite_origine_nom',
+            'motif', 'prestataire', 'commentaire', 'etat', 'etat_libelle',
+            'motif_retour',
+            'problemes_signales', 'probleme_constate', 'probleme_constate_libelle',
+            'solution_proposee', 'solution_proposee_libelle',
+            'diagnostic_confirme', 'diagnostic_libelle', 'diagnostic_agent',
+            'date_diagnostic', 'diagnostic_par',
+            'decision', 'decision_libelle', 'decision_raisons', 'decision_partagee',
+            'date_partage_decision', 'decision_partagee_par', 'decision_partagee_par_nom',
+            'analyse',
+            'date_envoi', 'envoyee_par', 'envoyee_par_nom',
+            'date_retour', 'terminee_par', 'terminee_par_nom',
+            'date_remise_en_stock', 'remise_par', 'remise_par_nom',
+            'date_restitution', 'restituee_par', 'restituee_par_nom',
+            'document_fichier', 'document_fichier_url', 'document_present',
+            'document_televerse_par', 'document_televerse_par_nom', 'document_televerse_le',
+        ]
+        read_only_fields = fields
+
+
+class EnvoyerReparationInputSerializer(serializers.Serializer):
+    article = serializers.PrimaryKeyRelatedField(queryset=Article.objects.all())
+    motif = serializers.CharField(required=False, allow_blank=True, default='')
+    prestataire = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    problemes = serializers.PrimaryKeyRelatedField(
+        many=True, required=False, queryset=ProblemeReparation.objects.all()
+    )
+
+
+class DiagnosticReparationInputSerializer(serializers.Serializer):
+    confirmation = serializers.ChoiceField(choices=['confirme', 'infirme'])
+    probleme_constate = serializers.PrimaryKeyRelatedField(
+        queryset=ProblemeReparation.objects.all(), required=False, allow_null=True
+    )
+    nouveau_probleme = serializers.CharField(required=False, allow_blank=True, default='')
+    solution_proposee = serializers.PrimaryKeyRelatedField(
+        queryset=SolutionReparation.objects.all(), required=False, allow_null=True
+    )
+    nouvelle_solution = serializers.CharField(required=False, allow_blank=True, default='')
+    solution_type_action = serializers.ChoiceField(
+        choices=[c[0] for c in SolutionReparation.TYPE_ACTION_CHOICES],
+        required=False, default='conseil',
+    )
+    diagnostic_agent = serializers.CharField(required=False, allow_blank=True, default='')
+    decision = serializers.ChoiceField(
+        choices=[c[0] for c in Reparation.DECISION_CHOICES] + [''], required=False, default=''
+    )
+    decision_raisons = serializers.CharField(required=False, allow_blank=True, default='')
+    decision_partagee = serializers.BooleanField(required=False, default=False)
+
+
+class TerminerReparationInputSerializer(serializers.Serializer):
+    commentaire = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+
+class RetourReparationInputSerializer(serializers.Serializer):
+    motif = serializers.CharField()
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +843,7 @@ class UtilisateurProfileSerializer(serializers.ModelSerializer):
     entites = serializers.PrimaryKeyRelatedField(
         many=True, queryset=Entite.objects.all(), required=False
     )
+    email = serializers.EmailField(required=False)
 
     class Meta:
         model = Utilisateur
@@ -395,7 +853,24 @@ class UtilisateurProfileSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id']
 
+    def validate_email(self, value):
+        value = (value or '').strip().lower()
+        if not value:
+            raise serializers.ValidationError("L'adresse e-mail est obligatoire.")
+        comptes = Utilisateur.objects.filter(email__iexact=value)
+        if self.instance:
+            comptes = comptes.exclude(pk=self.instance.pk)
+        if comptes.exists():
+            raise serializers.ValidationError("Cette adresse e-mail est déjà utilisée.")
+        return value
+
     def validate(self, attrs):
+        email = attrs.get('email', getattr(self.instance, 'email', ''))
+        if not (email or '').strip():
+            raise serializers.ValidationError({
+                'email': "L'adresse e-mail est obligatoire."
+            })
+
         role = attrs.get('role', getattr(self.instance, 'role', None))
         entites = attrs.get('entites')
         if entites is None:
@@ -454,8 +929,6 @@ class UtilisateurCreationSerializer(serializers.ModelSerializer):
         import string
         from datetime import timedelta
 
-        from django.conf import settings
-        from django.core.mail import send_mail
         from django.db import transaction
         from django.utils import timezone
         from django.utils.text import slugify
@@ -464,6 +937,10 @@ class UtilisateurCreationSerializer(serializers.ModelSerializer):
         first_name = validated_data['first_name'].strip()
         last_name = validated_data['last_name'].strip()
         email = validated_data['email']
+        role_libelle = dict(Utilisateur.ROLE_CHOICES).get(
+            validated_data.get('role'), validated_data.get('role')
+        )
+        entites_libelle = ', '.join(e.nom_entite for e in entites) or 'Aucune'
 
         base = slugify(f'{first_name}.{last_name}') or email.split('@')[0]
         base = base[:140]
@@ -496,7 +973,10 @@ class UtilisateurCreationSerializer(serializers.ModelSerializer):
             message = (
                 f'Bonjour {first_name} {last_name},\n\n'
                 'Votre compte PAOSITRA SMART ASSET a été créé.\n\n'
+                'Informations du compte :\n'
                 f'Nom de connexion : {first_name} {last_name}\n'
+                f'Rôle : {role_libelle}\n'
+                f'Entité : {entites_libelle}\n'
                 f'Mot de passe temporaire : {temporary_password}\n\n'
                 'Ce mot de passe expire dans 24 heures. '
                 'Lors de votre première connexion, vous devrez choisir un nouveau mot de passe.\n\n'
@@ -504,16 +984,7 @@ class UtilisateurCreationSerializer(serializers.ModelSerializer):
             )
 
         try:
-            sent = send_mail(
-                sujet,
-                message,
-                settings.DEFAULT_FROM_EMAIL,
-                [email],
-                fail_silently=False
-            )
-
-            if sent != 1:
-                raise RuntimeError('Envoi du message non confirmé.')
+            envoyer_email(sujet, message, [email])
 
         except Exception:
             logger.exception(

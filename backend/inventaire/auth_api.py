@@ -32,6 +32,7 @@ def _role_libelle(user):
         'dga': 'Directeur Général Adjoint (DGA)',
         'directeur_dsid': 'Directeur DSID',
         'agent_came': 'Agent CAME',
+        'agent_maintenance': 'Agent de maintenance',
         'demandeur': 'Demandeur',
         'agent_direction': 'Agent Direction',
         'auditeur': 'Auditeur',

@@ -14,12 +14,19 @@ import {
 const ROLES = [
   { value: 'admin', label: 'Administrateur' },
   { value: 'agent_dsid', label: 'Agent DSID' },
-  { value: 'agent_validation', label: 'Agent de validation (DCA)' },
+  { value: 'dg', label: 'Directeur Général (DG)' },
+  { value: 'dga', label: 'Directeur Général Adjoint (DGA)' },
+  { value: 'directeur_dsid', label: 'Directeur DSID' },
   { value: 'agent_came', label: 'Agent CAME' },
+  { value: 'agent_maintenance', label: 'Agent de maintenance' },
   { value: 'demandeur', label: 'Demandeur' },
   { value: 'agent_direction', label: 'Agent de direction' },
   { value: 'auditeur', label: 'Auditeur' },
 ];
+
+const ROLES_OBSOLETES = {
+  agent_validation: 'Ancien agent de validation (DCA)',
+};
 
 const FORM_INITIAL = {
   email: '',
@@ -173,7 +180,9 @@ export default function Utilisateurs() {
       (r) => r.value === role
     );
 
-    return trouve ? trouve.label : role;
+    return trouve
+      ? trouve.label
+      : ROLES_OBSOLETES[role] || role;
   }
 
   function nomEntite(utilisateur) {

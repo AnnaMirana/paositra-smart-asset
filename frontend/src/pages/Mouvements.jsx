@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
-import { Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
+import { useAuth } from '../auth/AuthContext';
+import { Badge, Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
 import { fmtDateHeure, TYPES_MOUVEMENT } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 
@@ -11,12 +12,19 @@ export default function Mouvements() {
   const [typeMouvement, setTypeMouvement] = useState('');
   const [entiteId, setEntiteId] = useState('');
   const [selectedAgent, setSelectedAgent] = useState(null);
+  const [sortiePourPreuve, setSortiePourPreuve] = useState(null);
+  const preuveInputRef = useRef(null);
+  const { user } = useAuth();
 
   const { data: entites } = useLoad(() => api.list('entites'), []);
   const { data, loading, error, reload } = useLoad(
     () => api.list('mouvements', { type_mouvement: typeMouvement, entite: entiteId }),
     [typeMouvement, entiteId],
   );
+  // Décisions et refus enregistrés sur les lignes de bons de sortie.
+  // Le serveur ne renvoie que celles visibles par l'utilisateur (entité pour un demandeur).
+  const { data: interventions, loading: chargementDecisions, error: erreurDecisions, reload: reloadDecisions } =
+    useLoad(() => api.list('interventions'), []);
 
   // Regroupe uniquement les mouvements portant la même référence d'opération.
   // Les anciennes lignes sans operation_ref restent affichées individuellement.
@@ -66,6 +74,20 @@ export default function Mouvements() {
 
   return (
     <>
+      <input ref={preuveInputRef} type="file" accept=".pdf,.jpg,.jpeg,.png" style={{ display: 'none' }} onChange={async (e) => {
+        const fichier = e.target.files?.[0];
+        if (!fichier || !sortiePourPreuve) return;
+        try {
+          await api.televerserPreuveSortie(sortiePourPreuve, fichier);
+          alert('Document signé enregistré. Il est maintenant consultable depuis les mouvements.');
+          reload();
+        } catch (err) {
+          alert('Téléversement impossible : ' + err.message);
+        } finally {
+          setSortiePourPreuve(null);
+          e.target.value = '';
+        }
+      }} />
       <PageHeader titre="Mouvements" sousTitre="Historique complet : jamais supprimé, jamais modifié à la main." />
       <Card>
         <div className="filtres">
@@ -114,6 +136,7 @@ export default function Mouvements() {
                     <th className="num">Quantité totale</th>
                     <th>Entité</th>
                     <th>Enregistré par</th>
+                    <th>Document de sortie</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -152,6 +175,18 @@ export default function Mouvements() {
                           {m.utilisateur_nom_saisi || m.utilisateur_nom || '—'}
                         </button>
                       </td>
+                      <td>
+                        {m.sortie_id ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                            <a href={`/api/sorties/${m.sortie_id}/bon-physique/`} target="_blank" rel="noreferrer">Bon physique PDF</a>
+                            {m.preuve_disponible ? (
+                              <a href={`/api/sorties/${m.sortie_id}/preuve/`} target="_blank" rel="noreferrer">Consulter le bon signé</a>
+                            ) : (user?.role === 'agent_came' || user?.role === 'admin' || user?.is_superuser) ? (
+                              <button type="button" className="btn btn-sm" onClick={() => { setSortiePourPreuve(m.sortie_id); preuveInputRef.current?.click(); }}>Téléverser le scan signé</button>
+                            ) : <span style={{ color: '#b45309' }}>Bon signé en attente</span>}
+                          </div>
+                        ) : '—'}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -160,6 +195,70 @@ export default function Mouvements() {
             {mouvementsGroupes.length > LIMITE && (
               <small>
                 {LIMITE} opérations les plus récentes affichées sur {mouvementsGroupes.length}. Utilise les filtres pour affiner.
+              </small>
+            )}
+          </>
+        )}
+      </Card>
+
+      <Card titre="Décisions et refus sur les bons de sortie">
+        {chargementDecisions && !interventions ? (
+          <Loading />
+        ) : erreurDecisions && !interventions ? (
+          <ErreurChargement erreur={erreurDecisions} onRetry={reloadDecisions} />
+        ) : (interventions || []).length === 0 ? (
+          <Empty>Aucune décision enregistrée.</Empty>
+        ) : (
+          <>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Bon</th>
+                    <th>Article / Étape</th>
+                    <th className="num">Quantité demandée</th>
+                    <th>Décision</th>
+                    <th>Motif</th>
+                    <th>Décidée par</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {interventions.slice(0, LIMITE).map((i) => {
+                    const refusee = i.quantite_decidee === 0;
+                    const partielle =
+                      !refusee && i.quantite_demandee != null && i.quantite_decidee < i.quantite_demandee;
+                    return (
+                      <tr key={i.id}>
+                        <td>{fmtDateHeure(i.date_intervention)}</td>
+                        <td>{i.bon_reference || '—'}</td>
+                        <td>
+                          {i.article_nom || '—'}
+                          <div style={{ color: '#64748b', fontSize: '0.8rem' }}>
+                            {i.role_intervention_libelle || i.role_intervention}
+                          </div>
+                        </td>
+                        <td className="num">{i.quantite_demandee ?? '—'}</td>
+                        <td>
+                          {refusee ? (
+                            <Badge ton="rouge">Refusée</Badge>
+                          ) : partielle ? (
+                            <Badge ton="jaune">{`Accordée partiellement : ${i.quantite_decidee}`}</Badge>
+                          ) : (
+                            <Badge ton="vert">{`Accordée : ${i.quantite_decidee}`}</Badge>
+                          )}
+                        </td>
+                        <td>{i.motif || '—'}</td>
+                        <td>{i.utilisateur_nom || '—'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {interventions.length > LIMITE && (
+              <small>
+                {LIMITE} décisions les plus récentes affichées sur {interventions.length}.
               </small>
             )}
           </>

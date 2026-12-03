@@ -1,14 +1,17 @@
 import { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
+import { peutEnvoyerReparation, peutMaintenir } from '../lib/roles';
 import Logo from './Logo';
 
 const MENU = [
   { to: '/', label: 'Tableau de bord', end: true },
   { to: '/bons-sortie', label: 'Bons de sortie' },
   { to: '/entrees', label: 'Entrées' },
-  { to: '/stock', label: 'Stock' },
+  { to: '/stock', label: 'Stock', stockGeneral: true },
+  { to: '/mon-stock', label: 'Mon stock' },
   { to: '/articles', label: 'Articles' },
+  { to: '/maintenance', label: 'Maintenance', maintenance: true },
   { to: '/mouvements', label: 'Mouvements' },
   { to: '/referentiels', label: 'Référentiels' },
 ];
@@ -33,7 +36,10 @@ export default function Layout() {
         <Logo clair />
 
         <nav>
-          {MENU.map((m) => (
+          {MENU.filter((m) => (
+            (!m.maintenance || peutEnvoyerReparation(user) || peutMaintenir(user))
+            && (!m.stockGeneral || !user || user.role !== 'demandeur' || user.is_superuser)
+          )).map((m) => (
             <NavLink
               key={m.to}
               to={m.to}

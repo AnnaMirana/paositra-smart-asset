@@ -2,8 +2,6 @@ import functools
 import secrets
 import string
 from datetime import timedelta
-from django.conf import settings
-from django.core.mail import send_mail
 from django.utils import timezone
 
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
@@ -11,25 +9,40 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import ProtectedError
 from django.http import HttpResponse, FileResponse, Http404
 import mimetypes
+from io import BytesIO
+from xml.sax.saxutils import escape
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from rest_framework.parsers import JSONParser, FormParser, MultiPartParser
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 from django.db import transaction
 
 from . import services
+from .emails import envoyer_email
 from .models import (
     Article, BonSortie, Categorie, Entite, Entree, Fournisseur, Intervient,
-    LigneBSortie, Mouvement, Sortie, TypeArticle, Utilisateur,  # <-- S'assurer que Utilisateur est importé
+    LigneBSortie, Mouvement, ProblemeReparation, Reparation, SolutionReparation,
+    Sortie, TypeArticle, Utilisateur,
 )
 from .serializers import (
     ArticleSerializer, BonSortieSerializer, CategorieSerializer, DecisionLigneSerializer,
-    EntiteSerializer, EntreeSerializer, FournisseurSerializer, IntervientSerializer,
+    DiagnosticReparationInputSerializer,
+    EntiteSerializer, EntreeSerializer, EnvoyerReparationInputSerializer,
+    FournisseurSerializer, ImportEntreeCSVInputSerializer, IntervientSerializer,
     LigneBSortieInputSerializer, LigneBSortieSerializer, LigneEntreeInputSerializer,
-    MouvementSerializer, SortieInputSerializer, SortieSerializer, TypeArticleSerializer,
-    UtilisateurProfileSerializer, verifier_document,  UtilisateurCreationSerializer,# validation des pièces jointes
+    MouvementSerializer, ProblemeReparationSerializer, ReceptionEntreeInputSerializer,
+    ReparationSerializer, RetourReparationInputSerializer, SolutionReparationSerializer,
+    SortieInputSerializer, SortieSerializer, TerminerReparationInputSerializer,
+    TypeArticleSerializer,
+    UtilisateurProfileSerializer, verifier_document, UtilisateurCreationSerializer,
 )
 
 from rest_framework import serializers
@@ -228,9 +241,22 @@ class TypeArticleViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.Model
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         self._controle_ecriture()
+        if (
+            getattr(self, 'action', None) in ('stock', 'export_excel', 'export_pdf')
+            and _role(request.user) == 'demandeur'
+            and not _est_admin(request.user)
+        ):
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied(
+                "Le stock général est réservé aux agents habilités. "
+                "Consultez « Mon stock » pour vos articles."
+            )
 
     def get_queryset(self):
-        return _filtrer(super().get_queryset(), self.request, ['categorie', 'gestion_individuelle'])
+        return _filtrer(
+            super().get_queryset(), self.request,
+            ['categorie', 'gestion_individuelle', 'nature'],
+        )
 
     def _lignes_export(self):
         types = self.filter_queryset(self.get_queryset())
@@ -259,12 +285,24 @@ class TypeArticleViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.Model
 
 class ArticleViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     # Lecture seule : un Article naît toujours d'une entrée (services.enregistrer_ligne_entree).
-    queryset = Article.objects.all().order_by('id')
+    queryset = Article.objects.select_related(
+        'type_article__categorie', 'entite_actuelle'
+    ).order_by('id')
     serializer_class = ArticleSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _filtrer(super().get_queryset(), self.request, ['type_article'])
+        qs = super().get_queryset()
+        user = self.request.user
+        if _role(user) == 'demandeur' and not _est_admin(user):
+            ids = list(user.entites.values_list('id', flat=True))
+            if len(ids) != 1:
+                return qs.none()
+            qs = qs.filter(entite_actuelle_id=ids[0])
+        return _filtrer(
+            qs, self.request,
+            ['type_article', 'statut', 'entite_actuelle'],
+        )
 
 
 # ----- Entrées -----
@@ -312,31 +350,84 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
     @gerer_erreurs_metier
     def ajouter_ligne(self, request, pk=None):
         entree = self.get_object()
-        entree_data = self.get_serializer(data=request.data)
-        entree_data.is_valid(raise_exception=True)
-        type_article = entree_data.validated_data['type_article']
-        quantite = entree_data.validated_data['quantite']
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        type_article = donnees.validated_data['type_article']
+        quantite = donnees.validated_data['quantite']
 
-        ligne, articles = services.enregistrer_ligne_entree(
+        ligne = services.ajouter_ligne_entree_en_attente(
             entree=entree,
             type_article=type_article,
             quantite=quantite,
-            utilisateur=request.user,
         )
         return Response({
             'ligne_id': ligne.id,
             'type_article': type_article.nom_type_article,
             'quantite': quantite,
             'gestion_individuelle': type_article.gestion_individuelle,
-            'articles_crees': [a.ref_article for a in articles],
-            'stock_apres': type_article.quantite_stock,
+            'statut_entree': entree.statut,
+            'message': "Ligne enregistrée. Le stock sera crédité après confirmation de réception par le CAME.",
+        }, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], serializer_class=ReceptionEntreeInputSerializer)
+    @gerer_erreurs_metier
+    def confirmer_reception(self, request, pk=None):
+        entree = self.get_object()
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        receptions = {
+            item['ligne']: {
+                'quantite_recue': item['quantite_recue'],
+                'articles': item.get('articles', []),
+            }
+            for item in donnees.validated_data['receptions']
+        }
+        entree = services.confirmer_reception_entree(entree, request.user, receptions)
+        return Response(EntreeSerializer(entree, context={'request': request}).data)
+
+    @action(detail=False, methods=['post'], url_path='importer-csv',
+            parser_classes=[MultiPartParser, FormParser])
+    @gerer_erreurs_metier
+    def importer_csv(self, request):
+        _exiger_roles(request, 'agent_dsid', 'agent_came')
+        fichier = request.FILES.get('fichier')
+        if not fichier:
+            raise DRFValidationError({'fichier': 'Choisissez le fichier CSV à importer.'})
+        if not fichier.name.lower().endswith('.csv'):
+            raise DRFValidationError({'fichier': 'Le fichier doit être un CSV.'})
+        donnees = ImportEntreeCSVInputSerializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        verifier = request.query_params.get('verifier') in ('1', 'true', 'oui')
+
+        entree, rapport = services.importer_reception_csv(
+            fichier=fichier,
+            utilisateur=request.user,
+            ref_entree=donnees.validated_data['ref_entree'],
+            date_entree=donnees.validated_data['date_entree'],
+            origine=donnees.validated_data['origine'],
+            fournisseur=donnees.validated_data.get('fournisseur'),
+            verifier_seulement=verifier,
+        )
+        if entree is None:
+            corps = {'rapport': rapport}
+            if not rapport['valide']:
+                corps['erreur'] = (
+                    f"Le fichier contient {len(rapport['erreurs'])} erreur(s) : "
+                    "corrigez-le puis recommencez."
+                )
+                return Response(corps, status=status.HTTP_400_BAD_REQUEST)
+            return Response(corps)
+
+        return Response({
+            'entree': EntreeSerializer(entree, context={'request': request}).data,
+            'rapport': rapport,
         }, status=status.HTTP_201_CREATED)
 
 
 # ----- Bons de sortie (workflow) -----
 
 class BonSortieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewSet):
-    queryset = BonSortie.objects.all().order_by('-id')
+    queryset = BonSortie.objects.prefetch_related('sorties').all().order_by('-id')
     serializer_class = BonSortieSerializer
     permission_classes = [IsAuthenticated]
 
@@ -354,7 +445,7 @@ class BonSortieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelVi
                 return qs.none()
             qs = qs.filter(entite_id=entite_ids[0], utilisateur=user)
         elif role == 'agent_came' and not _est_admin(user):
-            qs = qs.filter(statut__in=['valide', 'sorti'])
+            qs = qs.filter(statut__in=['valide', 'partiellement_sorti', 'sorti', 'cloture'])
         elif role in ('dg', 'dga', 'directeur_dsid') and not _est_admin(user):
             qs = qs.filter(autorite_choisie=role)
         qs = _filtrer(qs, self.request, ['statut', 'entite'])
@@ -468,15 +559,27 @@ class LigneBSortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
                 return qs.none()
             qs = qs.filter(bon_sortie__entite_id=ids[0], bon_sortie__utilisateur=user)
         elif _role(user) == 'agent_came' and not _est_admin(user):
-            qs = qs.filter(bon_sortie__statut__in=['valide', 'sorti'])
+            qs = qs.filter(bon_sortie__statut__in=['valide', 'partiellement_sorti', 'sorti', 'cloture'])
         elif _role(user) in ('dg', 'dga', 'directeur_dsid') and not _est_admin(user):
             qs = qs.filter(bon_sortie__autorite_choisie=_role(user))
         return _filtrer(qs, self.request, ['bon_sortie', 'etat_ligne', 'type_article'])
 
     @action(detail=True, methods=['post'], serializer_class=DecisionLigneSerializer)
     @gerer_erreurs_metier
+    def decider(self, request, pk=None):
+        """DSID : fixe la quantité autorisée par ligne (0 = refus, motif obligatoire)."""
+        ligne = self.get_object()
+        decision = self.get_serializer(data=request.data)
+        decision.is_valid(raise_exception=True)
+        ligne = services.decider_ligne_dsid(
+            ligne, request.user, decision.validated_data['quantite'], decision.validated_data.get('motif', ''),
+        )
+        return Response(LigneBSortieSerializer(ligne).data)
+
+    @action(detail=True, methods=['post'], serializer_class=DecisionLigneSerializer)
+    @gerer_erreurs_metier
     def autoriser(self, request, pk=None):
-        """Autorité désignée : quantite = quantité accordée (0 = refus). Motif si décision partielle ou refus."""
+        """Autorité désignée : valide (quantité proposée) ou refuse (0 + motif) la ligne."""
         ligne = self.get_object()
         decision = self.get_serializer(data=request.data)
         decision.is_valid(raise_exception=True)
@@ -503,10 +606,11 @@ class IntervientViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
             ids = list(user.entites.values_list('id', flat=True))
             if len(ids) != 1:
                 return qs.none()
-            qs = qs.filter(ligne_bsortie__bon_sortie__entite_id=ids[0], ligne_bsortie__bon_sortie__utilisateur=user)
+            # L'entité demandeuse voit les décisions et refus de SES bons uniquement.
+            qs = qs.filter(ligne_bsortie__bon_sortie__entite_id=ids[0])
         elif _role(user) in ('dg', 'dga', 'directeur_dsid') and not _est_admin(user):
             qs = qs.filter(ligne_bsortie__bon_sortie__autorite_choisie=_role(user))
-        return _filtrer(qs, self.request, ['ligne_bsortie', 'role_intervention'])
+        return _filtrer(qs, self.request, ['ligne_bsortie', 'ligne_bsortie__bon_sortie', 'role_intervention'])
 
 
 # ----- Sorties -----
@@ -524,28 +628,154 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
             ids = list(user.entites.values_list('id', flat=True))
             if len(ids) != 1:
                 return qs.none()
-            qs = qs.filter(bon_sortie__entite_id=ids[0], bon_sortie__utilisateur=user)
+            qs = qs.filter(bon_sortie__entite_id=ids[0])
         return qs
 
-    @action(detail=False, methods=['post'], serializer_class=SortieInputSerializer, parser_classes=[MultiPartParser, FormParser])
+    @action(detail=False, methods=['get'], url_path='options')
+    def options_sortie(self, request):
+        """Articles et quantités encore livrables pour un bon validé."""
+        _exiger_roles(request, 'agent_came')
+        bon_id = request.query_params.get('bon_sortie')
+        if not bon_id:
+            raise DRFValidationError({'bon_sortie': 'Indiquez le bon de sortie.'})
+        try:
+            bon = BonSortie.objects.get(pk=bon_id)
+        except BonSortie.DoesNotExist:
+            raise Http404('Bon de sortie introuvable.')
+        if bon.statut not in ('valide', 'partiellement_sorti'):
+            raise DRFValidationError({'bon_sortie': 'Ce bon ne peut pas encore être livré.'})
+
+        resultat = []
+        for ligne in bon.lignes.filter(etat_ligne__in=('validee', 'partiellement_sortie')).select_related('type_article'):
+            deja = sum(x.quantite_livree for x in ligne.lignes_sortie.all())
+            restant = max(0, (ligne.quantite_validee or 0) - deja)
+            t = ligne.type_article
+            articles = []
+            if t.gestion_individuelle:
+                articles = list(Article.objects.filter(type_article=t, statut='en_stock').order_by('ref_article').values('id', 'ref_article', 'num_serie', 'qr_code'))
+            resultat.append({
+                'ligne_bsortie': ligne.id,
+                'type_article': t.id,
+                'type_article_nom': t.nom_type_article,
+                'gestion_individuelle': t.gestion_individuelle,
+                'quantite_autorisee': ligne.quantite_validee or 0,
+                'quantite_deja_livree': deja,
+                'quantite_restante': restant,
+                'stock_physique': t.quantite_stock,
+                'articles_disponibles': articles,
+            })
+        return Response({'bon_sortie': bon.id, 'reference_bs': bon.reference_bs, 'demandeur': bon.utilisateur.get_full_name(), 'entite': bon.entite.nom_entite, 'lignes': resultat})
+
+    @action(detail=False, methods=['post'], serializer_class=SortieInputSerializer, parser_classes=[JSONParser, FormParser, MultiPartParser])
     @gerer_erreurs_metier
     def effectuer(self, request):
-        """CAME : sortie physique d'un BS validé. `livraisons` optionnel : quantités réellement livrées par ligne."""
+        """CAME : enregistre les articles réellement remis, sans sélection automatique."""
         donnees = self.get_serializer(data=request.data)
         donnees.is_valid(raise_exception=True)
         bon_sortie = donnees.validated_data['bon_sortie']
-
+        lignes_livraison = donnees.validated_data.get('livraisons', [])
+        ids_lignes = [ligne['ligne_bsortie'] for ligne in lignes_livraison]
+        if len(ids_lignes) != len(set(ids_lignes)):
+            raise DRFValidationError({'livraisons': 'Une ligne du bon ne peut apparaître qu’une seule fois.'})
         livraisons = {
-            l['ligne_bsortie']: l['quantite_livree'] for l in donnees.validated_data.get('livraisons', [])
+            ligne['ligne_bsortie']: {
+                'quantite_livree': ligne['quantite_livree'],
+                'articles_ids': ligne.get('articles_ids', []),
+            }
+            for ligne in lignes_livraison
         }
         sortie = services.effectuer_sortie(
-            bon_sortie,
-            donnees.validated_data['date_sortie'],
-            request.user,
-            livraisons,
-            document_livraison=donnees.validated_data.get('document_livraison'),
+            bon_sortie, donnees.validated_data['date_sortie'], request.user, livraisons,
         )
-        return Response(SortieSerializer(sortie).data, status=status.HTTP_201_CREATED)
+        return Response(SortieSerializer(sortie, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['get'], url_path='bon-physique')
+    def bon_physique(self, request, pk=None):
+        """Génère le PDF imprimable à signer par le CAME et le réceptionnaire."""
+        sortie = self.get_object()
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm, topMargin=16*mm, bottomMargin=16*mm)
+        styles = getSampleStyleSheet()
+        mouvement_came = Mouvement.objects.filter(operation_ref=sortie.ref_sortie).first()
+        nom_came = (mouvement_came.utilisateur_nom_saisi if mouvement_came else '') or 'Agent CAME'
+        nom_receptionnaire = sortie.bon_sortie.utilisateur.get_full_name() or sortie.bon_sortie.utilisateur.username
+        bs = sortie.bon_sortie
+        autorite = bs.get_autorite_choisie_display() if bs.autorite_choisie else 'Non désignée'
+        designation = ''
+        if bs.autorite_choisie_par:
+            designation = (
+                f"Désignée par : {escape(bs.autorite_choisie_par.get_full_name() or bs.autorite_choisie_par.username)}"
+            )
+            if bs.autorite_choisie_le:
+                designation += f" le {timezone.localtime(bs.autorite_choisie_le):%d/%m/%Y %H:%M}"
+        decision = (
+            Intervient.objects
+            .filter(ligne_bsortie__bon_sortie=bs, role_intervention='autorisation')
+            .select_related('utilisateur')
+            .order_by('-date_intervention')
+            .first()
+        )
+        decision_texte = ''
+        if decision:
+            decision_texte = (
+                f"Décision enregistrée par : {escape(decision.utilisateur.get_full_name() or decision.utilisateur.username)}"
+                f" ({escape(decision.utilisateur.get_role_display())})"
+                f" le {timezone.localtime(decision.date_intervention):%d/%m/%Y %H:%M}"
+            )
+        elements = [
+            Paragraph('<b>PAOSITRA MALAGASY</b>', styles['Title']),
+            Paragraph('<b>BON DE SORTIE PHYSIQUE</b>', styles['Heading1']),
+            Paragraph(f"Référence : {escape(sortie.ref_sortie)}", styles['Normal']),
+            Paragraph(f"Bon de demande : {escape(bs.reference_bs)}", styles['Normal']),
+            Paragraph(f"Date de sortie : {sortie.date_sortie:%d/%m/%Y}", styles['Normal']),
+            Paragraph(f"Entité bénéficiaire : {escape(bs.entite.nom_entite)}", styles['Normal']),
+            Paragraph(f"Demandeur : {escape(nom_receptionnaire)}", styles['Normal']),
+            Paragraph(f"Autorité désignée : {escape(autorite)}", styles['Normal']),
+        ]
+        if designation:
+            elements.append(Paragraph(designation, styles['Normal']))
+        if decision_texte:
+            elements.append(Paragraph(decision_texte, styles['Normal']))
+        elements.append(Spacer(1, 8*mm))
+        rows = [['Désignation', 'Référence(s) physique(s)', 'Quantité remise']]
+        for ligne in sortie.lignes.select_related('type_article'):
+            refs = list(sortie.articles.filter(type_article=ligne.type_article).values_list('ref_article', flat=True))
+            rows.append([escape(ligne.type_article.nom_type_article), escape(', '.join(refs)) if refs else 'Suivi par quantité', str(ligne.quantite_livree)])
+        table = Table(rows, colWidths=[62*mm, 78*mm, 30*mm], repeatRows=1)
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#e2e8f0')),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#64748b')),
+            ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ('PADDING', (0,0), (-1,-1), 7),
+        ]))
+        elements += [table, Spacer(1, 18*mm), Paragraph('<b>Signatures de remise et de réception</b>', styles['Heading2']), Spacer(1, 8*mm)]
+        signatures = Table([
+            ['Agent CAME (remise)', 'Demandeur / représentant (réception)'],
+            [f'Nom : {escape(nom_came)}', f'Nom : {escape(nom_receptionnaire)} / représentant : __________________'],
+            ['Date : __________________________', 'Date : __________________________'],
+            ['Signature :', 'Signature :'],
+            ['', ''],
+        ], colWidths=[85*mm, 85*mm], rowHeights=[None, None, None, None, 38*mm])
+        signatures.setStyle(TableStyle([('GRID',(0,0),(-1,-1),0.5,colors.HexColor('#94a3b8')),('BACKGROUND',(0,0),(-1,0),colors.HexColor('#f1f5f9')),('PADDING',(0,0),(-1,-1),7),('VALIGN',(0,0),(-1,-1),'TOP')]))
+        elements.append(signatures)
+        doc.build(elements)
+        buffer.seek(0)
+        response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="bon-physique-{sortie.id}.pdf"'
+        return response
+
+    @action(detail=False, methods=['post'], url_path='cloturer-reliquat')
+    @gerer_erreurs_metier
+    def cloturer_reliquat(self, request):
+        bon_id = request.data.get('bon_sortie')
+        motif = request.data.get('motif', '')
+        try:
+            bon = BonSortie.objects.get(pk=bon_id)
+        except (BonSortie.DoesNotExist, TypeError, ValueError):
+            raise DRFValidationError({'bon_sortie': 'Bon de sortie invalide.'})
+        bon = services.cloturer_reliquat(bon, request.user, motif)
+        return Response(BonSortieSerializer(bon).data)
 
     @action(detail=True, methods=['get'], url_path='preuve')
     def preuve(self, request, pk=None):
@@ -583,6 +813,211 @@ class MouvementViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
 
 
 
+class ProblemeReparationViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewSet):
+    """Catalogue des pannes connues : lecture pour tous, écriture maintenance/admin."""
+    queryset = ProblemeReparation.objects.select_related('type_article').prefetch_related(
+        'solutions'
+    ).order_by('type_article_id', 'ordre', 'libelle')
+    serializer_class = ProblemeReparationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def _controle_ecriture(self):
+        if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            _exiger_roles(self.request, 'admin', 'agent_maintenance')
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        self._controle_ecriture()
+
+    def get_queryset(self):
+        return _filtrer(super().get_queryset(), self.request, ['type_article'])
+
+
+class SolutionReparationViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewSet):
+    """Solutions associées aux pannes : même règle d'écriture que le catalogue."""
+    queryset = SolutionReparation.objects.select_related('probleme').order_by(
+        'probleme_id', 'ordre', 'libelle'
+    )
+    serializer_class = SolutionReparationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def _controle_ecriture(self):
+        if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            _exiger_roles(self.request, 'admin', 'agent_maintenance')
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        self._controle_ecriture()
+
+    def get_queryset(self):
+        return _filtrer(super().get_queryset(), self.request, ['probleme'])
+
+
+class ReparationViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
+    # Le dossier est créé par « envoyer » : la maintenance ne fait qu'en suivre le cycle.
+    queryset = Reparation.objects.select_related(
+        'article__type_article', 'entite_origine', 'envoyee_par',
+        'terminee_par', 'remise_par', 'restituee_par',
+        'probleme_constate', 'solution_proposee', 'diagnostic_par',
+        'decision_partagee_par',
+    ).prefetch_related('problemes_signales').order_by('-date_envoi', '-id')
+    serializer_class = ReparationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        if _role(user) == 'demandeur' and not _est_admin(user):
+            # Le demandeur envoie en réparation et suit les dossiers de son entité.
+            ids = list(user.entites.values_list('id', flat=True))
+            if not ids:
+                return qs.none()
+            return qs.filter(entite_origine_id__in=ids)
+        return qs
+
+    @action(detail=False, methods=['post'], serializer_class=EnvoyerReparationInputSerializer)
+    @gerer_erreurs_metier
+    def envoyer(self, request):
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        reparation = services.envoyer_en_reparation(
+            article=donnees.validated_data['article'],
+            utilisateur=request.user,
+            motif=donnees.validated_data.get('motif') or '',
+            prestataire=donnees.validated_data.get('prestataire') or '',
+            problemes=donnees.validated_data.get('problemes') or [],
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=['get'])
+    def analyse(self, request, pk=None):
+        """Analyse du moteur : solutions connues, récidive et décision proposée."""
+        return Response(services.analyser_reparation(self.get_object()))
+
+    @action(detail=True, methods=['post'], serializer_class=DiagnosticReparationInputSerializer)
+    @gerer_erreurs_metier
+    def diagnostiquer(self, request, pk=None):
+        reparation = self.get_object()
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        valeurs = donnees.validated_data
+        reparation = services.diagnostiquer_reparation(
+            reparation,
+            request.user,
+            confirmation=valeurs['confirmation'],
+            probleme_constate=valeurs.get('probleme_constate'),
+            nouveau_probleme=valeurs.get('nouveau_probleme') or '',
+            solution_proposee=valeurs.get('solution_proposee'),
+            nouvelle_solution=valeurs.get('nouvelle_solution') or '',
+            solution_type_action=valeurs.get('solution_type_action') or 'conseil',
+            diagnostic_agent=valeurs.get('diagnostic_agent') or '',
+            decision=valeurs.get('decision') or '',
+            decision_raisons=valeurs.get('decision_raisons') or '',
+            decision_partagee=valeurs.get('decision_partagee') or False,
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data
+        )
+
+    @action(detail=True, methods=['post'], serializer_class=TerminerReparationInputSerializer)
+    @gerer_erreurs_metier
+    def terminer(self, request, pk=None):
+        reparation = self.get_object()
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        reparation = services.terminer_reparation(
+            reparation,
+            request.user,
+            commentaire=donnees.validated_data.get('commentaire') or '',
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data
+        )
+
+    @action(detail=True, methods=['post'], url_path='remettre-en-stock',
+            serializer_class=RetourReparationInputSerializer)
+    @gerer_erreurs_metier
+    def remettre_en_stock(self, request, pk=None):
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        reparation = services.remettre_en_stock(
+            self.get_object(), request.user, motif=donnees.validated_data['motif'],
+        )
+        return Response(ReparationSerializer(reparation).data)
+
+    @action(detail=True, methods=['post'], url_path='restituer-entite',
+            serializer_class=RetourReparationInputSerializer)
+    @gerer_erreurs_metier
+    def restituer_entite(self, request, pk=None):
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        reparation = services.restituer_a_entite(
+            self.get_object(), request.user, motif=donnees.validated_data['motif'],
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data
+        )
+
+    @action(detail=True, methods=['get'], url_path='document')
+    def document(self, request, pk=None):
+        """Justificatif de sortie du matériel (remise au CAME ou restitution à l'entité)."""
+        reparation = self.get_object()
+        return _reponse_fichier(reparation.document_fichier)
+
+    @action(detail=True, methods=['post'], url_path='televerser-document', parser_classes=[MultiPartParser, FormParser])
+    def televerser_document(self, request, pk=None):
+        _exiger_roles(request, 'agent_maintenance')
+        reparation = self.get_object()
+        fichier = request.FILES.get('document_fichier')
+        if not fichier:
+            raise DRFValidationError({'document_fichier': 'Choisissez le justificatif de sortie.'})
+        verifier_document(fichier)
+        reparation.document_fichier = fichier
+        reparation.document_televerse_par = request.user
+        reparation.document_televerse_le = timezone.now()
+        reparation.save(update_fields=[
+            'document_fichier', 'document_televerse_par', 'document_televerse_le',
+        ])
+        return Response(ReparationSerializer(reparation, context={'request': request}).data)
+
+
+class MonStockView(APIView):
+    """Stock physique détenu par une entité (consommables livrés + articles confiés)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        entites = Entite.objects.order_by('nom_entite')
+        est_demandeur = _role(user) == 'demandeur' and not _est_admin(user)
+
+        if est_demandeur:
+            # Un demandeur ne voit que le stock de son entité, quel que soit le paramètre.
+            disponibles = user.entites.order_by('nom_entite')
+            entite_ids = list(disponibles.values_list('id', flat=True))
+        else:
+            disponibles = entites
+            entite_ids = list(user.entites.values_list('id', flat=True))
+            if not entite_ids:
+                entite_ids = list(disponibles.values_list('id', flat=True))
+            param = request.query_params.get('entite')
+            if param:
+                try:
+                    entite_ids = [int(param)]
+                except (TypeError, ValueError):
+                    raise DRFValidationError({'entite': 'Identifiant d’entité invalide.'})
+
+        stock = services.stock_par_entite(entite_ids)
+        stock['entites'] = [
+            {'id': e.id, 'nom_entite': e.nom_entite, 'sigle_entite': e.sigle_entite}
+            for e in disponibles
+        ]
+        return Response(stock)
+
+
 class UtilisateurViewSet(
     mixins.CreateModelMixin,
     mixins.UpdateModelMixin,
@@ -607,19 +1042,22 @@ class UtilisateurViewSet(
     @action(detail=True, methods=['post'], url_path='renvoyer-mot-de-passe')
     def renvoyer_mot_de_passe(self, request, pk=None):
         utilisateur = self.get_object()
+        if not (utilisateur.email or '').strip():
+            return Response(
+                {'erreur': "Ce compte n'a pas d'adresse e-mail. Renseignez-la avant de renvoyer un mot de passe."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         alphabet = string.ascii_letters + string.digits + "!@#$%_-"
         temporaire = ''.join(secrets.choice(alphabet) for _ in range(20))
         try:
-            envoye = send_mail(
+            envoyer_email(
                 "Nouveau mot de passe temporaire PAOSITRA SMART ASSET",
-                f"Bonjour {utilisateur.get_full_name() or 'Utilisateur'},\\n\\n"
-                f"Nom de connexion : {utilisateur.get_full_name()}\\n"
-                f"Nouveau mot de passe temporaire : {temporaire}\\n"
+                f"Bonjour {utilisateur.get_full_name() or 'Utilisateur'},\n\n"
+                f"Nom de connexion : {utilisateur.get_full_name()}\n"
+                f"Nouveau mot de passe temporaire : {temporaire}\n"
                 "Il expire dans 24 heures et devra être remplacé à la prochaine connexion.",
-                settings.DEFAULT_FROM_EMAIL, [utilisateur.email], fail_silently=False
+                [utilisateur.email],
             )
-            if envoye != 1:
-                raise RuntimeError("Envoi non confirmé")
         except Exception:
             return Response(
                 {'erreur': "Impossible d'envoyer l'e-mail. Le compte n'a pas été modifié."},
