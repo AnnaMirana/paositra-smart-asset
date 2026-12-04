@@ -23,7 +23,7 @@ from django.utils import timezone
 
 from .justificatifs import generer_justificatif_reparation
 from .models import (
-    Article, BonSortie, Entree, Intervient, LigneBSortie, LigneEntree,
+    Article, BonSortie, Entite, Entree, Intervient, LigneBSortie, LigneEntree,
     LigneSortie, Mouvement, ProblemeReparation, Reparation, SolutionReparation,
     Sortie, TypeArticle, Utilisateur,
 )
@@ -53,6 +53,15 @@ def _verifier_role(utilisateur, roles_autorises, action):
     if not utilisateur.actif:
         raise PermissionDenied("Compte désactivé.")
     if utilisateur.is_superuser or utilisateur.role == 'admin' or utilisateur.role in roles_autorises:
+        return
+    raise PermissionDenied(f"Votre rôle ne permet pas de {action}.")
+
+
+def _verifier_role_strict(utilisateur, roles_autorises, action):
+    """Exige exactement l'un des rôles autorisés, sans passe-droit administrateur."""
+    if not utilisateur.actif:
+        raise PermissionDenied("Compte désactivé.")
+    if utilisateur.role in roles_autorises:
         return
     raise PermissionDenied(f"Votre rôle ne permet pas de {action}.")
 
@@ -95,7 +104,7 @@ def stock_disponible_pour_autorisation(type_article: TypeArticle) -> int:
 # ---------------------------------------------------------------------------
 
 def _preparer_identites(type_article, quantite, articles):
-    """Valide les identités manuelles fournies pour une réception individualisée."""
+    """Valide les références reçues et génère automatiquement le QR code à partir de la référence."""
     articles = list(articles or [])
     if not type_article.gestion_individuelle:
         if articles:
@@ -106,41 +115,46 @@ def _preparer_identites(type_article, quantite, articles):
 
     if len(articles) != quantite:
         raise ValidationError(
-            f"Pour '{type_article}', indiquez la référence ou le code QR de chacun des "
+            f"Pour '{type_article}', indiquez la référence unique de chacun des "
             f"{quantite} exemplaire(s) reçu(s) ({len(articles)} fourni(s))."
         )
 
     identites = []
     references_vues = set()
-    qr_vus = set()
+    series_vues = set()
     for index, article in enumerate(articles, start=1):
         if not isinstance(article, dict):
             raise ValidationError(f"Identité invalide pour l'exemplaire n°{index}.")
         reference = (article.get('ref_article') or '').strip()
-        qr_code = (article.get('qr_code') or '').strip()
         num_serie = (article.get('num_serie') or '').strip()
 
-        if not reference and not qr_code:
+        if not reference:
             raise ValidationError(
-                f"Exemplaire n°{index} de '{type_article}' : indiquez au moins la référence ou le code QR."
+                f"Exemplaire n°{index} de '{type_article}' : la référence unique est obligatoire."
             )
-        reference = reference or qr_code
 
-        if reference in references_vues:
+        cle_ref = reference.casefold()
+        if cle_ref in references_vues:
             raise ValidationError(f"Référence en double dans cette réception : '{reference}'.")
-        if qr_code and qr_code in qr_vus:
-            raise ValidationError(f"Code QR en double dans cette réception : '{qr_code}'.")
-        if Article.objects.filter(ref_article=reference).exists():
+        if Article.objects.filter(ref_article__iexact=reference).exists():
             raise ValidationError(f"La référence '{reference}' existe déjà.")
-        if qr_code and Article.objects.filter(qr_code=qr_code).exists():
-            raise ValidationError(f"Le code QR '{qr_code}' existe déjà.")
+        if Article.objects.filter(qr_code__iexact=reference).exists():
+            raise ValidationError(
+                f"Un code QR identique à la référence '{reference}' existe déjà."
+            )
 
-        references_vues.add(reference)
-        if qr_code:
-            qr_vus.add(qr_code)
+        if num_serie:
+            cle_serie = num_serie.casefold()
+            if cle_serie in series_vues:
+                raise ValidationError(f"Numéro de série en double dans cette réception : '{num_serie}'.")
+            if Article.objects.filter(num_serie__iexact=num_serie).exists():
+                raise ValidationError(f"Le numéro de série '{num_serie}' existe déjà.")
+            series_vues.add(cle_serie)
+
+        references_vues.add(cle_ref)
         identites.append({
             'ref_article': reference,
-            'qr_code': qr_code or None,
+            'qr_code': reference,
             'num_serie': num_serie or None,
         })
     return identites
@@ -159,13 +173,15 @@ def _crediter_reception(ligne, quantite, utilisateur, nom_agent='', identites=No
         articles_crees = []
         for i in range(quantite):
             identite = (identites or [])[i] if identites else None
+            ref_article = (
+                identite['ref_article']
+                if identite
+                else f"{ligne.entree.ref_entree}-{type_verrouille.id}-{i + 1:03d}"
+            )
+            qr_code = ref_article
             article = Article.objects.create(
-                ref_article=(
-                    identite['ref_article']
-                    if identite
-                    else f"{ligne.entree.ref_entree}-{type_verrouille.id}-{i + 1:03d}"
-                ),
-                qr_code=identite['qr_code'] if identite else None,
+                ref_article=ref_article,
+                qr_code=qr_code,
                 num_serie=identite['num_serie'] if identite else None,
                 type_article=type_verrouille,
                 ligne_entree=ligne,
@@ -191,6 +207,78 @@ def _crediter_reception(ligne, quantite, utilisateur, nom_agent='', identites=No
         operation_ref=f"ENT-{ligne.entree.ref_entree}-L{ligne.id}",
     )
     return type_verrouille, []
+
+
+def generer_qr_retroactifs(dry_run=False):
+    """Génère automatiquement le QR code (égal à ref_article) pour les articles
+    individualisés qui n'en possèdent pas encore, sans écraser les QR existants.
+    """
+    rapport = {
+        'dry_run': bool(dry_run),
+        'traites': 0,
+        'generes': 0,
+        'deja_presents': 0,
+        'ignores_non_individuels': 0,
+        'articles_generes': [],
+        'anomalies': [],
+        'conflits': [],
+    }
+
+    with transaction.atomic():
+        articles = list(
+            Article.objects.select_for_update(of=('self',))
+            .select_related('type_article')
+            .order_by('id')
+        )
+        qr_existants = {
+            (a.qr_code or '').strip().casefold()
+            for a in articles
+            if (a.qr_code or '').strip()
+        }
+
+        for article in articles:
+            rapport['traites'] += 1
+            if not article.type_article.gestion_individuelle:
+                rapport['ignores_non_individuels'] += 1
+                continue
+
+            qr_actuel = (article.qr_code or '').strip()
+            if qr_actuel:
+                rapport['deja_presents'] += 1
+                continue
+
+            ref = (article.ref_article or '').strip()
+            if not ref:
+                rapport['anomalies'].append({
+                    'article_id': article.id,
+                    'raison': "Référence d'article manquante : QR non généré.",
+                })
+                continue
+
+            cle = ref.casefold()
+            if cle in qr_existants:
+                rapport['conflits'].append({
+                    'article_id': article.id,
+                    'ref_article': ref,
+                    'raison': f"Le code QR « {ref} » est déjà attribué à un autre article.",
+                })
+                continue
+
+            if not dry_run:
+                article.qr_code = ref
+                article.save(update_fields=['qr_code'])
+            qr_existants.add(cle)
+            rapport['generes'] += 1
+            rapport['articles_generes'].append({
+                'id': article.id,
+                'ref_article': ref,
+                'qr_code': ref,
+            })
+
+        if dry_run:
+            transaction.set_rollback(True)
+
+    return rapport
 
 
 def ajouter_ligne_entree_en_attente(entree, type_article: TypeArticle, quantite: int):
@@ -400,7 +488,7 @@ def analyser_import_csv(fichier):
     groupes = {}
     ordre = []
     references = {}
-    qr_codes = {}
+    num_series = {}
     lignes_utiles = 0
 
     for numero, ligne in enumerate(lignes, start=2):
@@ -451,29 +539,31 @@ def analyser_import_csv(fichier):
                     "(quantité 1).",
                 )
                 continue
-            if not reference and not qr_code:
+            if not reference:
                 ajouter_erreur(
                     'ref_article',
-                    "Indiquez au moins la référence ou le code QR de l'exemplaire.",
+                    "La référence unique de l'exemplaire est obligatoire (le QR est généré automatiquement).",
                 )
                 continue
-            reference = reference or qr_code
-            if reference in references:
+            cle_ref = reference.casefold()
+            if cle_ref in references:
                 ajouter_erreur(
                     'ref_article',
-                    f"Référence « {reference} » déjà présente ligne {references[reference]}.",
+                    f"Référence « {reference} » déjà présente ligne {references[cle_ref]['ligne']}.",
                 )
                 continue
-            if qr_code and qr_code in qr_codes:
-                ajouter_erreur(
-                    'qr_code',
-                    f"Code QR « {qr_code} » déjà présent ligne {qr_codes[qr_code]}.",
-                )
-                continue
-            references[reference] = numero
-            if qr_code:
-                qr_codes[qr_code] = numero
-            identite = {'ref_article': reference, 'qr_code': qr_code, 'num_serie': num_serie}
+            if num_serie:
+                cle_serie = num_serie.casefold()
+                if cle_serie in num_series:
+                    ajouter_erreur(
+                        'num_serie',
+                        f"Numéro de série « {num_serie} » déjà présent ligne {num_series[cle_serie]['ligne']}.",
+                    )
+                    continue
+                num_series[cle_serie] = {'ligne': numero, 'valeur': num_serie}
+            references[cle_ref] = {'ligne': numero, 'valeur': reference}
+            # Le QR code est toujours généré automatiquement à partir de la référence.
+            identite = {'ref_article': reference, 'qr_code': reference, 'num_serie': num_serie}
         else:
             if reference or qr_code or num_serie:
                 ajouter_erreur(
@@ -499,25 +589,34 @@ def analyser_import_csv(fichier):
         raise ValidationError("Le fichier ne contient aucune ligne de données.")
 
     if references:
-        existantes = Article.objects.filter(
-            ref_article__in=list(references)
-        ).values_list('ref_article', flat=True)
-        for reference in existantes:
-            erreurs.append({
-                'ligne': references[reference],
-                'colonne': 'ref_article',
-                'message': f"La référence « {reference} » existe déjà dans le stock.",
-            })
-    if qr_codes:
-        existants = Article.objects.filter(
-            qr_code__in=list(qr_codes)
-        ).values_list('qr_code', flat=True)
-        for qr_code in existants:
-            erreurs.append({
-                'ligne': qr_codes[qr_code],
-                'colonne': 'qr_code',
-                'message': f"Le code QR « {qr_code} » existe déjà dans le stock.",
-            })
+        for ref_existante in Article.objects.values_list('ref_article', flat=True):
+            cle = (ref_existante or '').strip().casefold()
+            if cle in references:
+                info = references[cle]
+                erreurs.append({
+                    'ligne': info['ligne'],
+                    'colonne': 'ref_article',
+                    'message': f"La référence « {info['valeur']} » existe déjà dans le stock.",
+                })
+        for qr_existant in Article.objects.filter(qr_code__isnull=False).exclude(qr_code='').values_list('qr_code', flat=True):
+            cle = qr_existant.strip().casefold()
+            if cle in references:
+                info = references[cle]
+                erreurs.append({
+                    'ligne': info['ligne'],
+                    'colonne': 'ref_article',
+                    'message': f"Un code QR correspondant à « {info['valeur']} » existe déjà dans le stock.",
+                })
+    if num_series:
+        for serie_existante in Article.objects.filter(num_serie__isnull=False).exclude(num_serie='').values_list('num_serie', flat=True):
+            cle = serie_existante.strip().casefold()
+            if cle in num_series:
+                info = num_series[cle]
+                erreurs.append({
+                    'ligne': info['ligne'],
+                    'colonne': 'num_serie',
+                    'message': f"Le numéro de série « {info['valeur']} » existe déjà dans le stock.",
+                })
 
     erreurs.sort(key=lambda erreur: erreur['ligne'])
     rapport = {
@@ -1158,7 +1257,7 @@ def diagnostiquer_reparation(
     decision_raisons='', decision_partagee=False,
 ):
     """Enregistre le diagnostic de l'agent, la solution et la décision éventuelle."""
-    _verifier_role(utilisateur, ROLES_MAINTENANCE, "diagnostiquer une réparation")
+    _verifier_role_strict(utilisateur, ROLES_MAINTENANCE, "diagnostiquer une réparation")
     confirmation = (confirmation or '').strip()
     if confirmation not in ('confirme', 'infirme'):
         raise ValidationError("Indiquez si le problème signalé est confirmé ou infirmé.")
@@ -1293,7 +1392,7 @@ def _notifier_decision_reparation(reparation):
 
 def terminer_reparation(reparation, utilisateur, commentaire=''):
     """Enregistre la fin de la réparation ; l'article doit ensuite être remis en stock."""
-    _verifier_role(utilisateur, ROLES_MAINTENANCE, "clôturer une réparation")
+    _verifier_role_strict(utilisateur, ROLES_MAINTENANCE, "clôturer une réparation")
 
     with transaction.atomic():
         rep = Reparation.objects.select_for_update().select_related('article').get(pk=reparation.pk)
@@ -1310,7 +1409,7 @@ def terminer_reparation(reparation, utilisateur, commentaire=''):
 
 def remettre_en_stock(reparation, utilisateur, motif='', nom_agent=''):
     """Réintègre un article réparé dans le stock disponible du CAME."""
-    _verifier_role(utilisateur, ROLES_MAINTENANCE, "remettre un article réparé en stock")
+    _verifier_role_strict(utilisateur, ROLES_MAINTENANCE, "remettre un article réparé en stock")
     motif = (motif or '').strip()
     if not motif:
         raise ValidationError("La raison du retour au CAME est obligatoire.")
@@ -1397,7 +1496,7 @@ def _notifier_remise_au_came(reparation, article):
 
 def restituer_a_entite(reparation, utilisateur, motif='', nom_agent=''):
     """Rend l'article réparé à son entité d'origine, sans passer par le stock CAME."""
-    _verifier_role(utilisateur, ROLES_MAINTENANCE, "restituer un article réparé à une entité")
+    _verifier_role_strict(utilisateur, ROLES_MAINTENANCE, "restituer un article réparé à une entité")
     motif = (motif or '').strip()
     if not motif:
         raise ValidationError("La raison de la restitution à l'entité est obligatoire.")
@@ -1459,13 +1558,24 @@ def stock_par_entite(entite_ids):
     """Quantités consommables et articles individualisés actuellement détenus."""
     entite_ids = [int(x) for x in entite_ids]
     if not entite_ids:
-        return {'consommables': [], 'articles': []}
+        return {
+            'consommables': [],
+            'consommables_par_entite': [],
+            'articles': [],
+            'synthese_entites': [],
+        }
+
+    entites_map = {
+        entite.id: entite
+        for entite in Entite.objects.filter(id__in=entite_ids).order_by('nom_entite', 'sigle_entite', 'type_entite')
+    }
 
     totaux = {}
+    totaux_par_entite = {}
     mouvements = (
         Mouvement.objects
         .filter(entite_id__in=entite_ids, type_article__isnull=False)
-        .select_related('type_article__categorie')
+        .select_related('type_article__categorie', 'entite')
         .order_by('id')
     )
     for mouvement in mouvements:
@@ -1477,6 +1587,18 @@ def stock_par_entite(entite_ids):
             {'type_article': mouvement.type_article, 'quantite': 0},
         )
         entree['quantite'] += sens * (mouvement.quantite or 0)
+
+        if mouvement.entite_id:
+            cle = (mouvement.entite_id, mouvement.type_article_id)
+            entree_entite = totaux_par_entite.setdefault(
+                cle,
+                {
+                    'entite': mouvement.entite,
+                    'type_article': mouvement.type_article,
+                    'quantite': 0,
+                },
+            )
+            entree_entite['quantite'] += sens * (mouvement.quantite or 0)
 
     consommables = []
     for entree in sorted(totaux.values(), key=lambda x: x['type_article'].nom_type_article):
@@ -1493,30 +1615,89 @@ def stock_par_entite(entite_ids):
             'quantite': entree['quantite'],
         })
 
+    consommables_par_entite = []
+    conso_count_par_entite = {}
+    for entree in sorted(
+        totaux_par_entite.values(),
+        key=lambda x: (
+            x['entite'].nom_entite,
+            x['entite'].sigle_entite,
+            x['type_article'].nom_type_article,
+        ),
+    ):
+        if entree['quantite'] == 0:
+            continue
+        entite = entree['entite']
+        type_article = entree['type_article']
+        conso_count_par_entite[entite.id] = conso_count_par_entite.get(entite.id, 0) + entree['quantite']
+        consommables_par_entite.append({
+            'entite_id': entite.id,
+            'entite_nom': entite.nom_entite,
+            'entite_sigle': entite.sigle_entite,
+            'entite_type': entite.type_entite,
+            'entite_type_libelle': entite.get_type_entite_display(),
+            'type_article': type_article.id,
+            'type_article_nom': type_article.nom_type_article,
+            'categorie_nom': type_article.categorie.nom_categorie,
+            'nature': type_article.nature,
+            'date_expiration': type_article.date_expiration,
+            'jours_alerte': type_article.jours_alerte,
+            'quantite': entree['quantite'],
+        })
+
     articles = list(
         Article.objects
         .filter(statut='sorti', entite_actuelle_id__in=entite_ids)
-        .select_related('type_article__categorie')
-        .order_by('type_article__nom_type_article', 'ref_article')
+        .select_related('type_article__categorie', 'entite_actuelle')
+        .order_by('entite_actuelle__nom_entite', 'entite_actuelle__sigle_entite', 'type_article__nom_type_article', 'ref_article')
     )
-    articles_detenus = [
-        {
+    articles_count_par_entite = {}
+    articles_detenus = []
+    for article in articles:
+        entite = article.entite_actuelle
+        if entite:
+            articles_count_par_entite[entite.id] = articles_count_par_entite.get(entite.id, 0) + 1
+        articles_detenus.append({
             'id': article.id,
             'ref_article': article.ref_article,
+            'qr_code': article.qr_code,
             'num_serie': article.num_serie,
             'cle_licence': article.cle_licence,
             'type_article': article.type_article_id,
             'type_article_nom': article.type_article.nom_type_article,
             'categorie_nom': article.type_article.categorie.nom_categorie,
             'nature': article.type_article.nature,
+            'entite_id': entite.id if entite else None,
+            'entite_nom': entite.nom_entite if entite else None,
+            'entite_sigle': entite.sigle_entite if entite else None,
+            'entite_type': entite.type_entite if entite else None,
+            'entite_type_libelle': entite.get_type_entite_display() if entite else None,
             'date_expiration': article.date_expiration_effective,
             'date_expiration_source': (
                 'article' if article.date_expiration
                 else ('type' if article.type_article.date_expiration else None)
             ),
             'jours_alerte': article.type_article.jours_alerte,
-        }
-        for article in articles
-    ]
+        })
 
-    return {'consommables': consommables, 'articles': articles_detenus}
+    synthese_entites = []
+    for entite in sorted(entites_map.values(), key=lambda e: (e.nom_entite, e.sigle_entite, e.type_entite)):
+        nb_articles = articles_count_par_entite.get(entite.id, 0)
+        qte_conso = conso_count_par_entite.get(entite.id, 0)
+        synthese_entites.append({
+            'entite_id': entite.id,
+            'nom_entite': entite.nom_entite,
+            'sigle_entite': entite.sigle_entite,
+            'type_entite': entite.type_entite,
+            'type_entite_libelle': entite.get_type_entite_display(),
+            'nb_articles': nb_articles,
+            'quantite_consommables': qte_conso,
+            'total_materiel': nb_articles + qte_conso,
+        })
+
+    return {
+        'consommables': consommables,
+        'consommables_par_entite': consommables_par_entite,
+        'articles': articles_detenus,
+        'synthese_entites': synthese_entites,
+    }

@@ -51,6 +51,20 @@ export const api = {
   stock: (typeId) =>
     requete('GET', `/types-article/${typeId}/stock/`),
 
+  referencesCame: (typeId) =>
+    requete('GET', `/types-article/${typeId}/references-came/`),
+
+  scannerArticle: (code) =>
+    requete('GET', `/articles/scanner/${construireQuery({ code })}`),
+
+  etiquettesQrUrl: (params = {}) =>
+    `/api/articles/etiquettes-qr/${construireQuery(params)}`,
+
+  qrSvgUrl: (articleId) => `/api/articles/${articleId}/qr-svg/`,
+
+  imprimerDocumentUrl: (ressource, id, format = 'pdf') =>
+    `/api/${ressource}/${id}/imprimer-${format}/`,
+
   // --- Entrées ---
   ajouterLigneEntree: (entreeId, donnees) =>
     requete(
@@ -186,6 +200,15 @@ export const api = {
 
     window.open(
       `/api/${ressource}/export-${format}/${query}`,
+      '_blank',
+      'noopener,noreferrer'
+    );
+  },
+
+  exporterMonStock: (format = 'excel', entiteId) => {
+    const query = construireQuery({ entite: entiteId });
+    window.open(
+      `/api/mon-stock/export-${format}/${query}`,
       '_blank',
       'noopener,noreferrer'
     );

@@ -198,7 +198,7 @@ export default function Utilisateurs() {
     );
 
     return entite
-      ? entite.nom_entite
+      ? `${entite.nom_entite} (${entite.sigle_entite})${entite.type_entite_libelle ? ` — ${entite.type_entite_libelle}` : ''}`
       : 'Entité inconnue';
   }
 
@@ -308,7 +308,7 @@ export default function Utilisateurs() {
                       key={entite.id}
                       value={entite.id}
                     >
-                      {entite.nom_entite}
+                      {entite.nom_entite} ({entite.sigle_entite}){entite.type_entite_libelle ? ` — ${entite.type_entite_libelle}` : ''}
                     </option>
                   ))}
                 </select>

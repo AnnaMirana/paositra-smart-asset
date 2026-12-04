@@ -9,7 +9,8 @@ const MENU = [
   { to: '/bons-sortie', label: 'Bons de sortie' },
   { to: '/entrees', label: 'Entrées' },
   { to: '/stock', label: 'Stock', stockGeneral: true },
-  { to: '/mon-stock', label: 'Mon stock' },
+  { to: '/mon-stock', label: 'Mon stock', labelAdmin: 'Stock des entités' },
+  { to: '/scanner', label: 'Scanner' },
   { to: '/articles', label: 'Articles' },
   { to: '/maintenance', label: 'Maintenance', maintenance: true },
   { to: '/mouvements', label: 'Mouvements' },
@@ -49,7 +50,7 @@ export default function Layout() {
                 `nav-item ${isActive ? 'actif' : ''}`
               }
             >
-              {m.label}
+              {m.labelAdmin && estAdmin ? m.labelAdmin : m.label}
             </NavLink>
           ))}
 

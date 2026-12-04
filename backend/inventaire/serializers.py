@@ -24,6 +24,7 @@ from .models import (
     Sortie,
     TypeArticle,
     Utilisateur,
+    normaliser_texte,
 )
 
 
@@ -60,17 +61,86 @@ class CategorieSerializer(serializers.ModelSerializer):
         model = Categorie
         fields = ['id', 'nom_categorie']
 
+    def validate_nom_categorie(self, value):
+        nom = normaliser_texte(value)
+        if not nom:
+            raise serializers.ValidationError("Le nom de la catégorie est obligatoire.")
+        qs = Categorie.objects.filter(nom_categorie__iexact=nom)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("Une catégorie avec ce nom existe déjà.")
+        return nom
+
 
 class FournisseurSerializer(serializers.ModelSerializer):
     class Meta:
         model = Fournisseur
         fields = ['id', 'nom_fournisseur', 'informations']
 
+    def validate_nom_fournisseur(self, value):
+        nom = normaliser_texte(value)
+        if not nom:
+            raise serializers.ValidationError("Le nom du fournisseur est obligatoire.")
+        qs = Fournisseur.objects.filter(nom_fournisseur__iexact=nom)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("Un fournisseur avec ce nom existe déjà.")
+        return nom
+
 
 class EntiteSerializer(serializers.ModelSerializer):
+    sigle_entite = serializers.CharField(max_length=30, required=True, allow_blank=False)
+    type_entite_libelle = serializers.CharField(source='get_type_entite_display', read_only=True)
+    libelle_complet = serializers.SerializerMethodField()
+
     class Meta:
         model = Entite
-        fields = ['id', 'nom_entite', 'sigle_entite', 'type_entite']
+        fields = [
+            'id', 'nom_entite', 'sigle_entite', 'type_entite',
+            'type_entite_libelle', 'libelle_complet',
+        ]
+
+    def get_libelle_complet(self, obj):
+        return f"{obj.nom_entite} ({obj.sigle_entite})" if obj.sigle_entite else obj.nom_entite
+
+    def validate_nom_entite(self, value):
+        nom = normaliser_texte(value)
+        if not nom:
+            raise serializers.ValidationError("Le nom du lieu est obligatoire.")
+        return nom
+
+    def validate_sigle_entite(self, value):
+        sigle = normaliser_texte(value)
+        if not sigle:
+            raise serializers.ValidationError("Le sigle du service est obligatoire.")
+        return sigle
+
+    def validate(self, attrs):
+        nom = attrs.get('nom_entite', getattr(self.instance, 'nom_entite', ''))
+        sigle = attrs.get('sigle_entite', getattr(self.instance, 'sigle_entite', ''))
+        type_entite = attrs.get('type_entite', getattr(self.instance, 'type_entite', ''))
+        nom = normaliser_texte(nom)
+        sigle = normaliser_texte(sigle)
+        if not sigle:
+            raise serializers.ValidationError({
+                'sigle_entite': "Le sigle du service est obligatoire."
+            })
+        qs = Entite.objects.filter(
+            nom_entite__iexact=nom,
+            sigle_entite__iexact=sigle,
+            type_entite=type_entite,
+        )
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError(
+                "Une entité avec ce lieu, ce sigle et ce type existe déjà."
+            )
+        attrs['nom_entite'] = nom
+        attrs['sigle_entite'] = sigle
+        return attrs
 
 
 class TypeArticleSerializer(serializers.ModelSerializer):
@@ -103,6 +173,32 @@ class TypeArticleSerializer(serializers.ModelSerializer):
             'quantite_stock', 'stock_physique', 'stock_reserve',
             'stock_disponible_pour_autorisation', 'jours_restants', 'etat_expiration',
         ]
+
+    def validate_nom_type_article(self, value):
+        nom = normaliser_texte(value)
+        if not nom:
+            raise serializers.ValidationError("Le nom du type d'article est obligatoire.")
+        return nom
+
+    def validate(self, attrs):
+        nom = normaliser_texte(
+            attrs.get('nom_type_article', getattr(self.instance, 'nom_type_article', ''))
+        )
+        categorie = attrs.get('categorie', getattr(self.instance, 'categorie', None))
+        if nom and categorie is not None:
+            qs = TypeArticle.objects.filter(
+                nom_type_article__iexact=nom,
+                categorie=categorie,
+            )
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    "Ce type d'article existe déjà dans cette catégorie."
+                )
+        if 'nom_type_article' in attrs:
+            attrs['nom_type_article'] = nom
+        return attrs
 
     def to_representation(self, instance):
         donnees = super().to_representation(instance)
@@ -160,6 +256,10 @@ class ArticleSerializer(serializers.ModelSerializer):
     entite_actuelle_nom = serializers.CharField(
         source='entite_actuelle.nom_entite', read_only=True, allow_null=True
     )
+    entite_actuelle_sigle = serializers.CharField(
+        source='entite_actuelle.sigle_entite', read_only=True, allow_null=True
+    )
+    entite_actuelle_libelle = serializers.SerializerMethodField()
     gestion_individuelle = serializers.BooleanField(
         source='type_article.gestion_individuelle', read_only=True
     )
@@ -178,9 +278,15 @@ class ArticleSerializer(serializers.ModelSerializer):
             'date_expiration', 'date_expiration_effective', 'date_expiration_source',
             'jours_alerte', 'jours_restants', 'etat_expiration',
             'statut', 'statut_libelle', 'entite_actuelle', 'entite_actuelle_nom',
+            'entite_actuelle_sigle', 'entite_actuelle_libelle',
             'type_article', 'type_article_nom', 'categorie_nom',
             'gestion_individuelle', 'ligne_entree',
         ]
+
+    def get_entite_actuelle_libelle(self, obj):
+        if not obj.entite_actuelle:
+            return None
+        return str(obj.entite_actuelle)
 
     def get_date_expiration_effective(self, obj):
         date_expiration = obj.date_expiration_effective
@@ -240,7 +346,7 @@ class LigneEntreeInputSerializer(serializers.Serializer):
 
 class ReceptionArticleInputSerializer(serializers.Serializer):
     ref_article = serializers.CharField(
-        max_length=150, required=False, allow_blank=True
+        max_length=150, required=True, allow_blank=False
     )
     qr_code = serializers.CharField(
         max_length=255, required=False, allow_blank=True
@@ -251,11 +357,12 @@ class ReceptionArticleInputSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         reference = (attrs.get('ref_article') or '').strip()
-        qr_code = (attrs.get('qr_code') or '').strip()
-        if not reference and not qr_code:
-            raise serializers.ValidationError(
-                "Indiquez au moins la référence ou le code QR de l'article."
-            )
+        if not reference:
+            raise serializers.ValidationError({
+                'ref_article': "La référence unique de l'article est obligatoire."
+            })
+        attrs['ref_article'] = reference
+        attrs['qr_code'] = reference
         return attrs
 
 
@@ -409,6 +516,10 @@ class BonSortieSerializer(serializers.ModelSerializer):
     entite_nom = serializers.CharField(
         source='entite.nom_entite', read_only=True
     )
+    entite_sigle = serializers.CharField(
+        source='entite.sigle_entite', read_only=True
+    )
+    entite_libelle = serializers.SerializerMethodField()
     utilisateur_nom = serializers.SerializerMethodField()
     statut_libelle = serializers.CharField(
         source='get_statut_display', read_only=True
@@ -420,6 +531,9 @@ class BonSortieSerializer(serializers.ModelSerializer):
     cloture_par_nom = serializers.SerializerMethodField()
     preuves_manquantes = serializers.SerializerMethodField()
     document_fichier_url = serializers.SerializerMethodField()
+
+    def get_entite_libelle(self, obj):
+        return str(obj.entite) if obj.entite else None
 
     def get_autorite_choisie_par_nom(self, obj):
         if not obj.autorite_choisie_par:
@@ -452,7 +566,7 @@ class BonSortieSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'reference_bs', 'date_bs', 'statut', 'statut_libelle',
             'document', 'document_fichier', 'document_fichier_url',
-            'entite', 'entite_nom',
+            'entite', 'entite_nom', 'entite_sigle', 'entite_libelle',
             'utilisateur', 'utilisateur_nom', 'lignes',
             'autorite_choisie', 'autorite_choisie_libelle',
             'autorite_choisie_par', 'autorite_choisie_par_nom', 'autorite_choisie_le',
@@ -623,9 +737,18 @@ class MouvementSerializer(serializers.ModelSerializer):
         read_only=True,
         allow_null=True
     )
+    entite_sigle = serializers.CharField(
+        source='entite.sigle_entite',
+        read_only=True,
+        allow_null=True
+    )
+    entite_libelle = serializers.SerializerMethodField()
     type_mouvement_libelle = serializers.CharField(
         source='get_type_mouvement_display', read_only=True
     )
+
+    def get_entite_libelle(self, obj):
+        return str(obj.entite) if obj.entite else None
 
     class Meta:
         model = Mouvement
@@ -634,7 +757,8 @@ class MouvementSerializer(serializers.ModelSerializer):
             'article', 'article_ref', 'type_article', 'type_article_nom', 'cible',
             'quantite', 'utilisateur', 'utilisateur_nom_saisi',
             'utilisateur_nom', 'utilisateur_role_saisi', 'operation_ref', 'entite',
-            'entite_nom', 'sortie_id', 'sortie_ref', 'preuve_disponible',
+            'entite_nom', 'entite_sigle', 'entite_libelle',
+            'sortie_id', 'sortie_ref', 'preuve_disponible',
         ]
         read_only_fields = fields
 
@@ -691,6 +815,10 @@ class ReparationSerializer(serializers.ModelSerializer):
     entite_origine_nom = serializers.CharField(
         source='entite_origine.nom_entite', read_only=True, allow_null=True
     )
+    entite_origine_sigle = serializers.CharField(
+        source='entite_origine.sigle_entite', read_only=True, allow_null=True
+    )
+    entite_origine_libelle = serializers.SerializerMethodField()
     restituee_par_nom = serializers.SerializerMethodField()
     document_fichier_url = serializers.SerializerMethodField()
     document_televerse_par_nom = serializers.SerializerMethodField()
@@ -744,18 +872,24 @@ class ReparationSerializer(serializers.ModelSerializer):
     def get_decision_partagee_par_nom(self, obj):
         return self._nom(obj.decision_partagee_par)
 
+    def get_entite_origine_libelle(self, obj):
+        return str(obj.entite_origine) if obj.entite_origine else None
+
     def _peut_voir_decision(self):
         request = self.context.get('request')
         utilisateur = getattr(request, 'user', None)
         if not utilisateur or not utilisateur.is_authenticated:
             return False
-        return bool(
-            utilisateur.is_superuser
-            or getattr(utilisateur, 'role', '') in ('agent_maintenance', 'admin')
-        )
+        return getattr(utilisateur, 'role', '') == 'agent_maintenance'
 
     def get_analyse(self, obj):
         if obj.etat != 'en_cours':
+            return None
+        request = self.context.get('request')
+        utilisateur = getattr(request, 'user', None)
+        if not utilisateur or not utilisateur.is_authenticated:
+            return None
+        if getattr(utilisateur, 'role', '') != 'agent_maintenance':
             return None
         from . import services
         return services.analyser_reparation(obj)
@@ -776,7 +910,7 @@ class ReparationSerializer(serializers.ModelSerializer):
         model = Reparation
         fields = [
             'id', 'ref_reparation', 'article', 'article_ref', 'type_article_nom',
-            'entite_origine', 'entite_origine_nom',
+            'entite_origine', 'entite_origine_nom', 'entite_origine_sigle', 'entite_origine_libelle',
             'motif', 'prestataire', 'commentaire', 'etat', 'etat_libelle',
             'motif_retour',
             'problemes_signales', 'probleme_constate', 'probleme_constate_libelle',

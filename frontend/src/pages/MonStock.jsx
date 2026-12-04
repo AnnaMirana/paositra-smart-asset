@@ -42,6 +42,7 @@ export default function MonStock() {
   if (error && !data) return <ErreurChargement erreur={error} onRetry={reload} />;
 
   const estDemandeur = user?.role === 'demandeur';
+  const estAdmin = Boolean(user && (user.role === 'admin' || user.is_superuser));
   const entites = data?.entites || [];
   const libelleEntite =
     entites.length === 1
@@ -51,11 +52,48 @@ export default function MonStock() {
   return (
     <>
       <PageHeader
-        titre="Mon stock"
+        titre={estAdmin ? 'Stock des entités' : 'Mon stock'}
         sousTitre="Articles physiques et consommables actuellement détenus par votre entité après attribution par le CAME."
       >
+        <button type="button" className="btn" onClick={() => api.exporterMonStock('excel', entiteId || undefined)}>
+          Excel
+        </button>
+        <button type="button" className="btn" onClick={() => api.exporterMonStock('pdf', entiteId || undefined)}>
+          PDF
+        </button>
         <button type="button" className="btn" onClick={reload}>Actualiser</button>
       </PageHeader>
+
+      {estAdmin && data.synthese_entites?.length > 0 && (
+        <Card titre="Synthèse du stock par entité">
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Lieu</th>
+                  <th>Service</th>
+                  <th>Type</th>
+                  <th className="num">Articles</th>
+                  <th className="num">Consommables</th>
+                  <th className="num">Total matériel</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.synthese_entites.map((entite) => (
+                  <tr key={entite.entite_id}>
+                    <td>{entite.nom_entite}</td>
+                    <td>{entite.sigle_entite}</td>
+                    <td>{entite.type_entite_libelle || entite.type_entite}</td>
+                    <td className="num">{entite.nb_articles}</td>
+                    <td className="num">{entite.quantite_consommables}</td>
+                    <td className="num">{entite.total_materiel}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
 
       {!estDemandeur && entites.length > 0 && (
         <Card>

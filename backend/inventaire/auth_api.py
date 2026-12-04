@@ -53,7 +53,10 @@ def _profil(user):
         entite_unique = {
             'id': entite.id,
             'nom_entite': entite.nom_entite,
+            'sigle_entite': entite.sigle_entite,
             'type_entite': entite.type_entite,
+            'type_entite_libelle': entite.get_type_entite_display(),
+            'libelle_complet': str(entite),
         }
 
     return {
@@ -63,6 +66,17 @@ def _profil(user):
         'role': user.role,
         'role_libelle': _role_libelle(user),
         'entites': [entite.id for entite in entites],
+        'entites_details': [
+            {
+                'id': entite.id,
+                'nom_entite': entite.nom_entite,
+                'sigle_entite': entite.sigle_entite,
+                'type_entite': entite.type_entite,
+                'type_entite_libelle': entite.get_type_entite_display(),
+                'libelle_complet': str(entite),
+            }
+            for entite in entites
+        ],
         'entite_unique': entite_unique,
         'authentifie': True,
         'is_staff': user.is_staff,

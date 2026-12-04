@@ -51,7 +51,7 @@ class ImportCSVTests(BaseTest):
 
     def _csv_ordinateurs(self, nombre):
         return self._csv([
-            f'Ordinateur portable;PC-{index:04d};QR-PC-{index:04d};SN-{index:04d};1'
+            f'Ordinateur portable;PC-{index:04d};;SN-{index:04d};1'
             for index in range(1, nombre + 1)
         ])
 
@@ -73,7 +73,7 @@ class ImportCSVTests(BaseTest):
             Mouvement.objects.filter(type_mouvement='entree', article__isnull=False).count(), 500
         )
         self.assertTrue(Article.objects.filter(
-            ref_article='PC-0001', qr_code='QR-PC-0001', num_serie='SN-0001'
+            ref_article='PC-0001', qr_code='PC-0001', num_serie='SN-0001'
         ).exists())
 
         self.assertTrue(reponse.data['rapport']['valide'])
@@ -153,13 +153,17 @@ class ImportCSVTests(BaseTest):
         self.assertIn('déjà présente ligne 2', erreur['message'])
         self.assertEqual(Entree.objects.count(), 0)
 
-    def test_doublon_code_qr_dans_le_fichier(self):
+    def test_qr_fourni_dans_csv_est_ignore_et_genere_depuis_la_reference(self):
         reponse = self._post(self.came, self._fichier(self._csv([
-            'Ordinateur portable;;QR-0301;;1',
-            'Ordinateur portable;;QR-0301;;1',
+            'Ordinateur portable;PC-0301;QR-MANUEL;SN-0301;1',
+            'Ordinateur portable;PC-0302;QR-MANUEL;SN-0302;1',
         ])))
-        self.assertEqual(reponse.status_code, 400)
-        self.assertIn('QR-0301', reponse.data['rapport']['erreurs'][0]['message'])
+        self.assertEqual(reponse.status_code, 201, reponse.data)
+        self.assertEqual(
+            list(Article.objects.filter(ref_article__startswith='PC-03')
+                 .order_by('ref_article').values_list('ref_article', 'qr_code')),
+            [('PC-0301', 'PC-0301'), ('PC-0302', 'PC-0302')],
+        )
 
     def test_reference_deja_presente_en_stock(self):
         self._entrer(self.type_ordi, 1)
@@ -201,12 +205,12 @@ class ImportCSVTests(BaseTest):
         self.assertEqual(reponse.status_code, 201, reponse.data)
         self.assertEqual(Article.objects.get(ref_article='PC-0402').type_article, self.type_ordi)
 
-    def test_reference_ou_qr_obligatoire(self):
+    def test_reference_obligatoire_meme_si_qr_fourni(self):
         reponse = self._post(self.came, self._fichier(self._csv([
             'Ordinateur portable;;;SN-0501;1',
         ])))
         self.assertEqual(reponse.status_code, 400)
-        self.assertIn('référence ou le code QR', reponse.data['rapport']['erreurs'][0]['message'])
+        self.assertIn('référence unique', reponse.data['rapport']['erreurs'][0]['message'])
 
     def test_quantite_sur_type_individuel_refusee(self):
         reponse = self._post(self.came, self._fichier(self._csv([

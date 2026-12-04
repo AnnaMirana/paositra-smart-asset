@@ -1,5 +1,5 @@
 // src/pages/BonsSortie.jsx
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { Alert, Card, Empty, ErreurChargement, Field, Loading, PageHeader, StatutBadge } from '../components/ui';
@@ -36,6 +36,7 @@ export default function BonsSortie() {
   const [choixAutoriteModal, setChoixAutoriteModal] = useState(null);
   const [autoriteSelectionnee, setAutoriteSelectionnee] = useState('dg');
   const [enregistrementPreuve, setEnregistrementPreuve] = useState(false);
+  const justificatifInputRef = useRef(null);
 
   // États pour la modale de détail et l'affichage des articles sortis par ligne
   const [bsSelectionne, setBsSelectionne] = useState(null);
@@ -305,6 +306,10 @@ export default function BonsSortie() {
         <div className="modal-backdrop" style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', background: 'rgba(0,0,0,0.5)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000 }}>
           <div className="card" style={{ background: '#fff', padding: '2rem', borderRadius: '8px', width: '90%', maxWidth: '850px', maxHeight: '90vh', overflowY: 'auto' }}>
             <h2>Détail du Bon de Sortie : {bsSelectionne.reference_bs}</h2>
+            <div className="form-actions">
+              <a className="btn" href={api.imprimerDocumentUrl('bons-sortie', bsSelectionne.id, 'pdf')} target="_blank" rel="noreferrer">Imprimer PDF</a>
+              <a className="btn" href={api.imprimerDocumentUrl('bons-sortie', bsSelectionne.id, 'excel')} target="_blank" rel="noreferrer">Imprimer Excel</a>
+            </div>
             <hr style={{ margin: '1rem 0' }} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1.5rem' }}>
               <p><strong>Date :</strong> {fmtDate(bsSelectionne.date_bs)}</p>
@@ -322,16 +327,23 @@ export default function BonsSortie() {
             </div>
 
             <div style={{ margin: '1rem 0' }}>
-              <strong>Justificatif du demandeur : </strong>
-              {bsSelectionne.document_fichier_url ? <a href={bsSelectionne.document_fichier_url} target="_blank" rel="noreferrer">Consulter le document</a> : <span>Non déposé</span>}
-              {(user?.id === bsSelectionne.utilisateur || user?.role === 'admin' || user?.is_superuser) && (
-                <input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={async (e) => {
-                  const fichier = e.target.files?.[0]; if (!fichier) return;
-                  try { const maj = await api.televerserDocumentBon(bsSelectionne.id, fichier); setBsSelectionne(maj); reload(); }
-                  catch (err) { alert('Téléversement impossible : ' + err.message); }
-                  e.target.value = '';
-                }} />
-              )}
+              {bsSelectionne.document_fichier_url ? (
+                <a href={bsSelectionne.document_fichier_url} target="_blank" rel="noreferrer">Consulter le document</a>
+              ) : (user?.id === bsSelectionne.utilisateur
+                && ['demandeur', 'agent_direction'].includes(user?.role))
+                || user?.role === 'admin' || user?.is_superuser ? (
+                <>
+                  <button type="button" className="btn" onClick={() => justificatifInputRef.current?.click()}>
+                    Ajouter un justificatif
+                  </button>
+                  <input ref={justificatifInputRef} type="file" accept=".pdf,.jpg,.jpeg,.png" hidden onChange={async (e) => {
+                    const fichier = e.target.files?.[0]; if (!fichier) return;
+                    try { const maj = await api.televerserDocumentBon(bsSelectionne.id, fichier); setBsSelectionne(maj); reload(); }
+                    catch (err) { alert('Téléversement impossible : ' + err.message); }
+                    e.target.value = '';
+                  }} />
+                </>
+              ) : null}
             </div>
 
             <div style={{ margin: '1rem 0', padding: '1rem', background: '#f8fafc', borderRadius: '6px' }}>
@@ -461,6 +473,7 @@ export default function BonsSortie() {
                           <th>Réf. Article</th>
                           <th>N° de Série</th>
                           <th>Code QR</th>
+                          <th>Étiquette QR</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -469,6 +482,11 @@ export default function BonsSortie() {
                             <td><strong>{art.ref_article || '—'}</strong></td>
                             <td>{art.num_serie || '—'}</td>
                             <td>{art.qr_code || '—'}</td>
+                            <td>
+                              <a className="btn btn-sm" href={api.etiquettesQrUrl({ ids: art.id })} target="_blank" rel="noreferrer">
+                                Imprimer
+                              </a>
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -610,11 +628,13 @@ export default function BonsSortie() {
                 <select value={entiteId} onChange={(e) => setEntiteId(e.target.value)} required>
                   <option value="">— Sélectionner —</option>
                   {(entites || []).map((e) => (
-                    <option key={e.id} value={e.id}>{e.nom_entite}</option>
+                    <option key={e.id} value={e.id}>
+                      {e.nom_entite} ({e.sigle_entite}){e.type_entite_libelle ? ` — ${e.type_entite_libelle}` : ''}
+                    </option>
                   ))}
                 </select>
               </Field>}
-              {user?.role === 'demandeur' && <p><strong>Entité associée :</strong> {user?.entite_unique?.nom_entite || 'Aucune entité associée — contacter l’administrateur'}</p>}
+              {user?.role === 'demandeur' && <p><strong>Entité associée :</strong> {user?.entite_unique?.libelle_complet || (user?.entite_unique ? `${user.entite_unique.nom_entite} (${user.entite_unique.sigle_entite})` : 'Aucune entité associée — contacter l’administrateur')}</p>}
             </div>
             <Field label="Document justificatif du bon de sortie (obligatoire)">
               <input type="file" accept=".pdf,.jpg,.jpeg,.png" required onChange={(e) => setDocumentBon(e.target.files?.[0] || null)} />

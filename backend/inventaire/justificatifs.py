@@ -6,6 +6,7 @@ from xml.sax.saxutils import escape
 
 from django.core.files.base import ContentFile
 from django.utils import timezone
+from . import etiquettes
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
@@ -120,8 +121,11 @@ def generer_justificatif_reparation(reparation, utilisateur, decision, motif_ret
     ]))
 
     histoire = [
-        Paragraph('PAOSITRA SMART ASSET', style_titre),
-        Paragraph('Gestion et traçabilité du patrimoine mobilier', style_sous_titre),
+        etiquettes._entete_export_pdf(
+            f'Justificatif de retour — {rep.ref_reparation}',
+            timezone.now(),
+            largeur=170 * mm,
+        ),
         Spacer(1, 6 * mm),
         Paragraph('JUSTIFICATIF DE RETOUR DE MATÉRIEL RÉPARÉ', style_titre),
         Spacer(1, 2 * mm),
@@ -149,7 +153,11 @@ def generer_justificatif_reparation(reparation, utilisateur, decision, motif_ret
         topMargin=18 * mm, bottomMargin=18 * mm,
         title=f'Justificatif {rep.ref_reparation}',
     )
-    document.build(histoire)
+    document.build(
+        histoire,
+        onFirstPage=etiquettes._pied_page_pdf,
+        onLaterPages=etiquettes._pied_page_pdf,
+    )
 
     if rep.document_fichier:
         rep.document_fichier.delete(save=False)

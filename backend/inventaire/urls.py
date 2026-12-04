@@ -22,6 +22,8 @@ router.register('solutions', views.SolutionReparationViewSet)
 router.register('utilisateurs', views.UtilisateurViewSet, basename='utilisateur')
 
 urlpatterns = [
+    path('mon-stock/export-pdf/', views.MonStockPdfExportView.as_view()),
+    path('mon-stock/export-excel/', views.MonStockExcelExportView.as_view()),
     path('mon-stock/', views.MonStockView.as_view()),
     path('auth/me/', auth_api.me),
     path('auth/login/', auth_api.login_view),

@@ -269,6 +269,12 @@ export default function Maintenance() {
           ? "Signalez la panne de l’article à envoyer : le moteur de diagnostic reconnaît les pannes connues et propose une solution à l’agent de maintenance."
           : "Analyse des articles reçus, diagnostic, décision, puis retour au CAME ou reprise directe avec justificatif PDF."}
       >
+        <button type="button" className="btn" onClick={() => api.exporter('reparations', 'excel')}>
+          Excel
+        </button>
+        <button type="button" className="btn" onClick={() => api.exporter('reparations', 'pdf')}>
+          PDF
+        </button>
         <button type="button" className="btn" onClick={reload}>Actualiser</button>
       </PageHeader>
 

@@ -14,6 +14,7 @@ import MonStock from './pages/MonStock';
 import Mouvements from './pages/Mouvements';
 import Referentiels from './pages/Referentiels';
 import Stock from './pages/Stock';
+import Scanner from './pages/Scanner';
 import Utilisateurs from './pages/Utilisateurs';
 
 function Contenu() {
@@ -50,6 +51,7 @@ function Contenu() {
         />
         <Route path="mon-stock" element={<MonStock />} />
         <Route path="articles" element={<Articles />} />
+        <Route path="scanner" element={<Scanner />} />
         <Route path="maintenance" element={<Maintenance />} />
         <Route path="mouvements" element={<Mouvements />} />
         <Route path="referentiels" element={<Referentiels />} />

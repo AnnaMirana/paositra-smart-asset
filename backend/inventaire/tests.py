@@ -5,10 +5,13 @@ DONNÉES DE TEST — FICTIVES.
 Lancer avec : python manage.py test inventaire
 """
 from datetime import date, timedelta
+from io import BytesIO
 import json
 import os
+import re
 import shutil
 import tempfile
+from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core import mail
@@ -17,9 +20,10 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from openpyxl import load_workbook
 from rest_framework.test import APIClient
 
-from . import services
+from . import etiquettes, services
 from .models import (
     Article, BonSortie, Categorie, Entite, Entree, Fournisseur, Intervient,
     LigneBSortie, LigneEntree, LigneSortie, Mouvement, ProblemeReparation,
@@ -758,6 +762,305 @@ class ApiTests(BaseTest):
     def test_api_protegee(self):
         self.assertEqual(self._client().get('/api/types-article/').status_code, 403)
 
+    def test_scanner_et_impressions_qr_respectent_les_permissions(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        article = articles[0]
+        admin = self._client(self.root)
+
+        scan = admin.get(f'/api/articles/scanner/?code={article.ref_article}')
+        self.assertEqual(scan.status_code, 200, scan.content)
+        self.assertEqual(scan.data['article']['id'], article.id)
+        self.assertEqual(scan.data['article']['qr_code'], article.ref_article)
+
+        autre_entite = Entite.objects.create(
+            nom_entite='Agence éloignée', sigle_entite='AE', type_entite='agence',
+        )
+        demandeur_autre = Utilisateur.objects.create_user(
+            'dem-autre', password='x', role='demandeur',
+        )
+        demandeur_autre.entites.add(autre_entite)
+        refuse = self._client(demandeur_autre).get(
+            f'/api/articles/scanner/?code={article.ref_article}',
+        )
+        self.assertEqual(refuse.status_code, 403)
+
+        qr_svg = admin.get(f'/api/articles/{article.id}/qr-svg/')
+        self.assertEqual(qr_svg.status_code, 200)
+        self.assertEqual(qr_svg['Content-Type'], 'image/svg+xml')
+
+        etiquette = admin.get(f'/api/articles/etiquettes-qr/?ids={article.id}')
+        self.assertEqual(etiquette.status_code, 200)
+        self.assertEqual(etiquette['Content-Type'], 'application/pdf')
+        self.assertTrue(etiquette.content.startswith(b'%PDF-'))
+        self.assertTrue(etiquette.content.rstrip().endswith(b'%%EOF'))
+
+    def test_qr_imprime_toujours_la_reference_meme_si_le_champ_qr_est_incoherent(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        article = articles[0]
+        article.qr_code = 'https://exemple.invalid/article'
+        article.save(update_fields=['qr_code'])
+        admin = self._client(self.root)
+
+        with patch('inventaire.views.etiquettes.generer_qr_svg', return_value=b'<svg/>') as generer:
+            response = admin.get(f'/api/articles/{article.id}/qr-svg/')
+        self.assertEqual(response.status_code, 200)
+        generer.assert_called_once_with(article.ref_article)
+
+        with patch(
+            'inventaire.etiquettes._qr_drawing',
+            wraps=etiquettes._qr_drawing,
+        ) as dessin_qr:
+            response = admin.get(f'/api/articles/etiquettes-qr/?ids={article.id}')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(dessin_qr.call_args.args[0], article.ref_article)
+
+    def test_references_came_et_types_par_quantite(self):
+        _, articles = self._entrer(self.type_ordi, 2)
+        came = self._client(self.came)
+        admin = self._client(self.root)
+        resultat = came.get(
+            f'/api/types-article/{self.type_ordi.id}/references-came/',
+        )
+        self.assertEqual(resultat.status_code, 200, resultat.content)
+        self.assertEqual(
+            [reference['ref_article'] for reference in resultat.data['references']],
+            [article.ref_article for article in articles],
+        )
+        sans_references = admin.get(
+            f'/api/types-article/{self.type_encre.id}/references-came/',
+        )
+        self.assertEqual(sans_references.status_code, 200)
+        self.assertFalse(sans_references.data['gestion_individuelle'])
+        self.assertEqual(sans_references.data['references'], [])
+
+    def test_entite_sigle_obligatoire_et_doublon_normalise_refuse(self):
+        admin = self._client(self.root)
+        sans_sigle = admin.post('/api/entites/', {
+            'nom_entite': 'Nouveau lieu',
+            'sigle_entite': '  ',
+            'type_entite': 'direction',
+        }, format='json')
+        self.assertEqual(sans_sigle.status_code, 400)
+        self.assertIn('sigle_entite', sans_sigle.data)
+
+        doublon = admin.post('/api/entites/', {
+            'nom_entite': '  direction   test ',
+            'sigle_entite': ' dt ',
+            'type_entite': 'direction',
+        }, format='json')
+        self.assertEqual(doublon.status_code, 400)
+
+        autre_service = admin.post('/api/entites/', {
+            'nom_entite': 'Direction Test',
+            'sigle_entite': 'INFO',
+            'type_entite': 'direction',
+        }, format='json')
+        self.assertEqual(autre_service.status_code, 201, autre_service.content)
+
+    def test_impressions_detail_entree_et_bon_sortie(self):
+        entree = self._entree('ENT-IMPRESSION')
+        services.enregistrer_ligne_entree(entree, self.type_encre, 3, self.came)
+        bon = self._bs([(self.type_encre, 2)])
+        client = self._client(self.root)
+
+        for ressource, identifiant in (
+            ('entrees', entree.id),
+            ('bons-sortie', bon.id),
+        ):
+            pdf = client.get(f'/api/{ressource}/{identifiant}/imprimer-pdf/')
+            self.assertEqual(pdf.status_code, 200, pdf.content)
+            self.assertEqual(pdf['Content-Type'], 'application/pdf')
+            self.assertTrue(pdf.content.startswith(b'%PDF-'))
+            self.assertTrue(pdf.content.rstrip().endswith(b'%%EOF'))
+            excel = client.get(f'/api/{ressource}/{identifiant}/imprimer-excel/')
+            self.assertEqual(excel.status_code, 200, excel.content)
+            self.assertIn(
+                'spreadsheetml',
+                excel['Content-Type'],
+            )
+            classeur = load_workbook(BytesIO(excel.content), data_only=True)
+            self.assertTrue(classeur.active.freeze_panes)
+            self.assertTrue(classeur.active.auto_filter.ref)
+            classeur.close()
+
+    def test_exports_listes_aplatissent_et_respectent_les_filtres(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        article = articles[0]
+        client = self._client(self.root)
+
+        excel = client.get(
+            f'/api/articles/export-excel/?statut=en_stock&search={article.ref_article}',
+        )
+        self.assertEqual(excel.status_code, 200, excel.content)
+        classeur = load_workbook(BytesIO(excel.content), data_only=True)
+        feuille = classeur.active
+        colonnes = [cell.value for cell in feuille[5]]
+        self.assertIn('Référence', colonnes)
+        self.assertNotIn('qr_code', colonnes)
+        self.assertNotIn('cle_licence', colonnes)
+        self.assertEqual(feuille['A6'].value, article.ref_article)
+        self.assertEqual(feuille.freeze_panes, 'A6')
+        self.assertEqual(feuille.auto_filter.ref, f'A5:{feuille.cell(5, len(colonnes)).column_letter}6')
+        classeur.close()
+
+        filtre = client.get(
+            f'/api/types-article/export-excel/?categorie={self.categorie.id}&search=Ordinateur',
+        )
+        self.assertEqual(filtre.status_code, 200, filtre.content)
+        classeur = load_workbook(BytesIO(filtre.content), data_only=True)
+        valeurs = [row[0] for row in classeur.active.iter_rows(min_row=6, values_only=True)]
+        self.assertEqual(valeurs, ['Ordinateur portable'])
+        classeur.close()
+
+    def test_export_pdf_liste_est_valide_et_pagine(self):
+        from .etiquettes import generer_pdf_export_liste
+
+        pdf = generer_pdf_export_liste(
+            'Rapport de test',
+            ['Référence', 'Désignation'],
+            [
+                [f'REF-{index:04d}', f'Équipement administratif numéro {index}']
+                for index in range(250)
+            ] + [['REF-LONGUE', 'Référence article; ' * 2500]],
+        )
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        self.assertTrue(pdf.rstrip().endswith(b'%%EOF'))
+        self.assertGreaterEqual(len(re.findall(rb'/Type\s*/Page\b', pdf)), 2)
+
+    def test_export_entree_volumineuse_est_aplati_et_pagine(self):
+        _, articles = self._entrer(self.type_ordi, 120)
+        client = self._client(self.root)
+
+        pdf = client.get('/api/entrees/export-pdf/')
+        self.assertEqual(pdf.status_code, 200, pdf.content)
+        self.assertTrue(pdf.content.startswith(b'%PDF-'))
+        self.assertTrue(pdf.content.rstrip().endswith(b'%%EOF'))
+        self.assertGreaterEqual(
+            len(re.findall(rb'/Type\s*/Page\b', pdf.content)),
+            2,
+        )
+
+        excel = client.get('/api/entrees/export-excel/')
+        self.assertEqual(excel.status_code, 200, excel.content)
+        classeur = load_workbook(BytesIO(excel.content), data_only=True)
+        feuille = classeur.active
+        colonnes = [cell.value for cell in feuille[5]]
+        index_reference = colonnes.index('Référence reçue / suivi') + 1
+        references = {
+            feuille.cell(row, index_reference).value
+            for row in range(6, feuille.max_row + 1)
+        }
+        self.assertEqual(references, {article.ref_article for article in articles})
+        classeur.close()
+
+    def test_export_bon_sortie_presente_une_ligne_par_type(self):
+        self._bs([(self.type_ordi, 2), (self.type_encre, 7)])
+        excel = self._client(self.root).get('/api/bons-sortie/export-excel/')
+        self.assertEqual(excel.status_code, 200, excel.content)
+        classeur = load_workbook(BytesIO(excel.content), data_only=True)
+        feuille = classeur.active
+        colonnes = [cell.value for cell in feuille[5]]
+        index_type = colonnes.index('Type d’article') + 1
+        valeurs = [
+            feuille.cell(row, index_type).value
+            for row in range(6, feuille.max_row + 1)
+        ]
+        self.assertEqual(
+            valeurs,
+            ['Ordinateur portable', 'Cartouche encre'],
+        )
+        classeur.close()
+
+    def test_export_mon_stock_reste_limite_a_l_entite_du_demandeur(self):
+        autre_entite = Entite.objects.create(
+            nom_entite='Agence non autorisée', sigle_entite='ANA', type_entite='agence',
+        )
+        excel = self._client(self.demandeur).get('/api/mon-stock/export-excel/')
+        self.assertEqual(excel.status_code, 200, excel.content)
+        classeur = load_workbook(BytesIO(excel.content), data_only=True)
+        lignes = list(classeur.active.iter_rows(min_row=6, values_only=True))
+        contenu = repr(lignes)
+        self.assertIn(self.entite.nom_entite, contenu)
+        self.assertNotIn(autre_entite.nom_entite, contenu)
+        classeur.close()
+        pdf = self._client(self.demandeur).get('/api/mon-stock/export-pdf/')
+        self.assertEqual(pdf.status_code, 200, pdf.content)
+        self.assertTrue(pdf.content.startswith(b'%PDF-'))
+        self.assertTrue(pdf.content.rstrip().endswith(b'%%EOF'))
+
+    def test_exports_appliquent_les_droits_et_masquent_les_decisions_privees(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        article = articles[0]
+        demandeur_excel = self._client(self.demandeur).get('/api/articles/export-excel/')
+        self.assertEqual(demandeur_excel.status_code, 200, demandeur_excel.content)
+        classeur = load_workbook(BytesIO(demandeur_excel.content), data_only=True)
+        self.assertNotIn(article.ref_article, [
+            row[0] for row in classeur.active.iter_rows(min_row=6, values_only=True)
+        ])
+        classeur.close()
+
+        dossier = Reparation.objects.create(
+            ref_reparation='REP-EXPORT',
+            article=article,
+            motif='Panne de test',
+            envoyee_par=self.demandeur,
+            decision='remplacer',
+            decision_raisons='Décision interne non partagée',
+        )
+        admin_excel = self._client(self.root).get('/api/reparations/export-excel/')
+        self.assertEqual(admin_excel.status_code, 200, admin_excel.content)
+        classeur = load_workbook(BytesIO(admin_excel.content), data_only=True)
+        feuille = classeur.active
+        colonnes = {cell.value: cell.column for cell in feuille[5]}
+        self.assertIn(feuille.cell(6, colonnes['Décision']).value, (None, ''))
+        self.assertIn(feuille.cell(6, colonnes['Raisons de la décision']).value, (None, ''))
+        classeur.close()
+
+        maintenance = Utilisateur.objects.create_user(
+            'maintenance-export', password='x', role='agent_maintenance',
+        )
+        maintenance_excel = self._client(maintenance).get('/api/reparations/export-excel/')
+        self.assertEqual(maintenance_excel.status_code, 200, maintenance_excel.content)
+        classeur = load_workbook(BytesIO(maintenance_excel.content), data_only=True)
+        feuille = classeur.active
+        colonnes = {cell.value: cell.column for cell in feuille[5]}
+        self.assertEqual(feuille.cell(6, colonnes['Décision']).value, 'Remplacer')
+        self.assertEqual(
+            feuille.cell(6, colonnes['Raisons de la décision']).value,
+            dossier.decision_raisons,
+        )
+        classeur.close()
+
+    def test_televersement_justificatif_refuse_aux_roles_non_autorises(self):
+        entree = self._entree('ENT-JUSTIF-REFUS')
+        fichier_entree = SimpleUploadedFile(
+            'entree.pdf', b'contenu', content_type='application/pdf',
+        )
+        self.assertEqual(
+            self._client(self.dsid).post(
+                f'/api/entrees/{entree.id}/televerser-document/',
+                {'document_fichier': fichier_entree},
+                format='multipart',
+            ).status_code,
+            403,
+        )
+
+        bon = self._bs([(self.type_encre, 1)])
+        autre_demandeur = Utilisateur.objects.create_user(
+            'dem-autre-justif', password='x', role='demandeur',
+        )
+        fichier_bon = SimpleUploadedFile(
+            'bon.pdf', b'contenu', content_type='application/pdf',
+        )
+        self.assertEqual(
+            self._client(autre_demandeur).post(
+                f'/api/bons-sortie/{bon.id}/televerser-document/',
+                {'document_fichier': fichier_bon},
+                format='multipart',
+            ).status_code,
+            404,
+        )
+
     def test_mouvements_exposent_la_cible_et_la_trace_des_refus(self):
         self._entrer(self.type_encre, 10)
         bs = self._bs([(self.type_encre, 5)], soumettre=True, preparer=False)
@@ -883,7 +1186,10 @@ class ApiTests(BaseTest):
         sortie_id = r.data['id']
         preuve = SimpleUploadedFile('preuve.pdf', b'preuve', content_type='application/pdf')
         self.assertEqual(came.post(f'/api/sorties/{sortie_id}/televerser-preuve/', {'document_livraison': preuve}, format='multipart').status_code, 200)
-        self.assertEqual(came.get(f'/api/sorties/{sortie_id}/bon-physique/').status_code, 200)
+        bon_physique = came.get(f'/api/sorties/{sortie_id}/bon-physique/')
+        self.assertEqual(bon_physique.status_code, 200)
+        self.assertTrue(bon_physique.content.startswith(b'%PDF-'))
+        self.assertTrue(bon_physique.content.rstrip().endswith(b'%%EOF'))
         s = came.get(f'/api/types-article/{self.type_encre.id}/stock/').data
         self.assertEqual((s['quantite_stock'], s['quantite_reservee']), (15, 2))
         self.assertEqual(came.post('/api/sorties/effectuer/', corps, format='json').status_code, 400)
@@ -965,7 +1271,7 @@ class ApiTests(BaseTest):
         receptions = {'receptions': [
             {'ligne': r1.data['ligne_id'], 'quantite_recue': 2, 'articles': [
                 {'ref_article': 'ORD-API-1', 'num_serie': 'SN-1'},
-                {'qr_code': 'QR-API-2'},
+                {'ref_article': 'ORD-API-2'},
             ]},
             {'ligne': r2.data['ligne_id'], 'quantite_recue': 50},
         ]}
@@ -1105,7 +1411,7 @@ class Lot4Tests(BaseTest):
         entree = services.confirmer_reception_entree(entree, self.came, {
             ligne.id: {'quantite_recue': 2, 'articles': [
                 {'ref_article': 'PC-001', 'num_serie': 'SN-001'},
-                {'qr_code': 'QR-PC-002'},
+                {'ref_article': 'PC-002'},
             ]},
         })
         ligne.refresh_from_db()
@@ -1117,7 +1423,7 @@ class Lot4Tests(BaseTest):
         articles = Article.objects.filter(type_article=self.type_ordi, ligne_entree=ligne).order_by('id')
         self.assertEqual(
             [(a.ref_article, a.qr_code, a.num_serie) for a in articles],
-            [('PC-001', None, 'SN-001'), ('QR-PC-002', 'QR-PC-002', None)],
+            [('PC-001', 'PC-001', 'SN-001'), ('PC-002', 'PC-002', None)],
         )
         ref = f'ENT-REC-PARTIEL-L{ligne.id}'
         self.assertEqual(Mouvement.objects.filter(operation_ref=ref).count(), 2)
@@ -1601,6 +1907,37 @@ class MaintenanceDiagnosticTests(BaseTest):
         if user:
             c.force_authenticate(user)
         return c
+
+    def test_administrateur_ne_peut_pas_decider_ou_cloturer_maintenance(self):
+        admin = Utilisateur.objects.create_user(
+            'admin-maintenance', password='x', role='admin',
+        )
+        _, articles = self._entrer(self.type_ordi, 1)
+        reparation = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        client = self._client(admin)
+        actions = [
+            (
+                'diagnostiquer',
+                {
+                    'confirmation': 'confirme',
+                    'probleme_constate': self.probleme.id,
+                    'solution_proposee': self.solution.id,
+                },
+            ),
+            ('terminer', {'commentaire': 'Fait'}),
+            ('remettre-en-stock', {'motif': 'Retour'}),
+            ('restituer-entite', {'motif': 'Retour'}),
+        ]
+        for action, donnees in actions:
+            with self.subTest(action=action):
+                response = client.post(
+                    f'/api/reparations/{reparation.id}/{action}/',
+                    donnees,
+                    format='json',
+                )
+                self.assertEqual(response.status_code, 403, response.content)
 
     def test_envoi_avec_mots_cles_et_analyse(self):
         self._entrer(self.type_ordi, 2)

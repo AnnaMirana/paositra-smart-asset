@@ -1,5 +1,5 @@
 // src/pages/Entrees.jsx
-import { Fragment, useState } from 'react';
+import { Fragment, useRef, useState } from 'react';
 import { api } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { Alert, Badge, Card, Empty, ErreurChargement, Field, Loading, PageHeader } from '../components/ui';
@@ -11,10 +11,10 @@ import { peutEcrire, peutImporterEntree, peutReceptionner } from '../lib/roles';
 // --- Import CSV -------------------------------------------------------------
 
 const MODELE_CSV = [
-  '\ufefftype_article;ref_article;qr_code;num_serie;quantite',
-  'Ordinateur portable;PC-0001;QR-PC-0001;SN-0001;1',
-  'Ordinateur portable;PC-0002;QR-PC-0002;SN-0002;1',
-  'Cartouche encre;;;;10',
+  '\ufefftype_article;ref_article;num_serie;quantite',
+  'Ordinateur portable;PC-0001;SN-0001;1',
+  'Ordinateur portable;PC-0002;SN-0002;1',
+  'Cartouche encre;;;10',
   '',
 ].join('\r\n');
 
@@ -61,6 +61,7 @@ export default function Entrees() {
   const [documentEntree, setDocumentEntree] = useState(null);
   const [lignes, setLignes] = useState([{ type_article: '', quantite: '' }]);
   const [erreur, setErreur] = useState('');
+  const justificatifInputRef = useRef(null);
 
   // États pour la modale de détail et la liste des articles individuels d'une ligne
   const [entreeSelectionnee, setEntreeSelectionnee] = useState(null);
@@ -94,7 +95,6 @@ export default function Entrees() {
 
   const identiteVide = () => ({
     ref_article: '',
-    qr_code: '',
     num_serie: '',
   });
 
@@ -239,12 +239,11 @@ export default function Entrees() {
 
       const sansIdentite = exemplaires.findIndex(
         (exemplaire) =>
-          !exemplaire.ref_article.trim()
-          && !exemplaire.qr_code.trim(),
+          !exemplaire.ref_article.trim(),
       );
       if (sansIdentite !== -1) {
         setErreurReception(
-          `« ${s.ligne.type_article_nom} », exemplaire n°${sansIdentite + 1} : indique au moins la référence ou le code QR.`,
+          `« ${s.ligne.type_article_nom} », exemplaire n°${sansIdentite + 1} : indique la référence unique.`,
         );
         return;
       }
@@ -262,7 +261,6 @@ export default function Entrees() {
               .slice(0, s.quantite_recue)
               .map((exemplaire) => ({
                 ref_article: exemplaire.ref_article.trim(),
-                qr_code: exemplaire.qr_code.trim(),
                 num_serie: exemplaire.num_serie.trim(),
               }))
             : [],
@@ -361,7 +359,6 @@ export default function Entrees() {
       const iType = indexDe('type_article');
       if (iType === -1) throw new Error('Colonne type_article absente du fichier importé.');
       const iRef = indexDe('ref_article');
-      const iQr = indexDe('qr_code');
       const iSerie = indexDe('num_serie');
       const iQuantite = indexDe('quantite');
 
@@ -372,11 +369,9 @@ export default function Entrees() {
         const cumul = parType.get(cle) || { identites: [], quantite: 0 };
         cumul.quantite += Math.max(parseInt(ligne[iQuantite] || '1', 10) || 1, 1);
         const reference = iRef >= 0 ? String(ligne[iRef] || '').trim() : '';
-        const qr = iQr >= 0 ? String(ligne[iQr] || '').trim() : '';
-        if (reference || qr) {
+        if (reference) {
           cumul.identites.push({
             ref_article: reference,
-            qr_code: qr,
             num_serie: iSerie >= 0 ? String(ligne[iSerie] || '').trim() : '',
           });
         }
@@ -436,6 +431,13 @@ export default function Entrees() {
         <div className="modal-backdrop" style={{ position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', background: 'rgba(0,0,0,0.5)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000 }}>
           <div className="card" style={{ background: '#fff', padding: '2rem', borderRadius: '8px', width: '90%', maxWidth: '850px', maxHeight: '90vh', overflowY: 'auto' }}>
             <h2>Détail de l'Entrée : {entreeSelectionnee.ref_entree}</h2>
+            <div className="form-actions">
+              <a className="btn" href={api.imprimerDocumentUrl('entrees', entreeSelectionnee.id, 'pdf')} target="_blank" rel="noreferrer">Imprimer PDF</a>
+              <a className="btn" href={api.imprimerDocumentUrl('entrees', entreeSelectionnee.id, 'excel')} target="_blank" rel="noreferrer">Imprimer Excel</a>
+              {entreeSelectionnee.lignes?.some((l) => l.gestion_individuelle && (l.quantite_recue || 0) > 0) && (
+                <a className="btn" href={api.etiquettesQrUrl({ entree: entreeSelectionnee.id })} target="_blank" rel="noreferrer">Étiquettes QR</a>
+              )}
+            </div>
             <hr style={{ margin: '1rem 0' }} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1.5rem' }}>
               <p><strong>Date d'arrivée :</strong> {fmtDate(entreeSelectionnee.date_entree)}</p>
@@ -466,16 +468,21 @@ export default function Entrees() {
             )}
 
             <div style={{ margin: '1rem 0' }}>
-              <strong>Document justificatif CAME : </strong>
-              {entreeSelectionnee.document_fichier_url ? <a href={entreeSelectionnee.document_fichier_url} target="_blank" rel="noreferrer">Consulter le document</a> : <span>Non déposé</span>}
-              {(user?.role === 'agent_came' || user?.role === 'admin' || user?.is_superuser) && (
-                <input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={async (e) => {
+              {entreeSelectionnee.document_fichier_url ? (
+                <a href={entreeSelectionnee.document_fichier_url} target="_blank" rel="noreferrer">Consulter le document</a>
+              ) : (user?.role === 'agent_came' || user?.role === 'admin' || user?.is_superuser) ? (
+                <>
+                  <button type="button" className="btn" onClick={() => justificatifInputRef.current?.click()}>
+                    Ajouter un justificatif
+                  </button>
+                  <input ref={justificatifInputRef} type="file" accept=".pdf,.jpg,.jpeg,.png" hidden onChange={async (e) => {
                   const fichier = e.target.files?.[0]; if (!fichier) return;
                   try { const maj = await api.televerserDocumentEntree(entreeSelectionnee.id, fichier); setEntreeSelectionnee(maj); reload(); }
                   catch (err) { alert('Téléversement impossible : ' + err.message); }
                   e.target.value = '';
                 }} />
-              )}
+                </>
+              ) : null}
             </div>
 
             {enAttenteReception(entreeSelectionnee) && peutReceptionner(user)
@@ -541,14 +548,14 @@ export default function Entrees() {
                           <tr>
                             <td colSpan={3} style={{ background: '#f8fafc' }}>
                               <p style={{ margin: '0 0 0.5rem', fontWeight: 'bold' }}>
-                                Identifiez chaque exemplaire reçu — référence ou code QR obligatoire, n° de série facultatif.
+                                Identifiez chaque exemplaire reçu — référence unique obligatoire, n° de série facultatif. Le QR est généré automatiquement.
                               </p>
                               {exemplaires.map((exemplaire, index) => (
                                 <div
                                   key={index}
                                   style={{
                                     display: 'grid',
-                                    gridTemplateColumns: 'auto 1fr 1fr 1fr',
+                                    gridTemplateColumns: 'auto 1fr 1fr',
                                     gap: '0.5rem',
                                     alignItems: 'end',
                                     marginBottom: '0.5rem',
@@ -560,13 +567,6 @@ export default function Entrees() {
                                       value={exemplaire.ref_article}
                                       onChange={(e) => changerIdentite(l.id, index, 'ref_article', e.target.value)}
                                       placeholder="Réf. constructeur"
-                                    />
-                                  </Field>
-                                  <Field label="Code QR">
-                                    <input
-                                      value={exemplaire.qr_code}
-                                      onChange={(e) => changerIdentite(l.id, index, 'qr_code', e.target.value)}
-                                      placeholder="QR (si pas de réf.)"
                                     />
                                   </Field>
                                   <Field label="N° de série (facultatif)">
@@ -691,8 +691,7 @@ export default function Entrees() {
             <h2>Importer des exemplaires depuis un fichier CSV</h2>
             <p style={{ color: '#475569', fontSize: '0.9rem', marginTop: '0.35rem' }}>
               Une ligne par exemplaire reçu. Colonnes attendues : type_article (obligatoire), ref_article,
-              qr_code, num_serie, quantite. Pour un type géré individuellement, ref_article ou qr_code
-              est obligatoire.
+              num_serie, quantite. Pour un type géré individuellement, ref_article est obligatoire ; le QR est généré automatiquement.
             </p>
 
             <div className="form-grille">

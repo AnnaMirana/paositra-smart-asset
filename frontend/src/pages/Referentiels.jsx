@@ -486,8 +486,9 @@ export default function Referentiels() {
                   />
                 </Field>
 
-                <Field label="Sigle (facultatif)">
+                <Field label="Sigle du service (obligatoire)">
                   <input
+                    required
                     value={form.sigle_entite}
                     onChange={(e) =>
                       changer('sigle_entite', e.target.value)

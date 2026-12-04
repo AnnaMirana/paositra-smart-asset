@@ -85,8 +85,8 @@ export default function Articles() {
   return (
     <>
       <PageHeader titre="Articles" sousTitre="Exemplaires physiques suivis individuellement (ordinateurs, imprimantes…).">
-        <button type="button" className="btn" onClick={() => api.exporter('articles', 'excel', { type_article: typeId })}>Excel</button>
-        <button type="button" className="btn" onClick={() => api.exporter('articles', 'pdf', { type_article: typeId })}>PDF</button>
+        <button type="button" className="btn" onClick={() => api.exporter('articles', 'excel', { type_article: typeId, statut, search: recherche })}>Excel</button>
+        <button type="button" className="btn" onClick={() => api.exporter('articles', 'pdf', { type_article: typeId, statut, search: recherche })}>PDF</button>
       </PageHeader>
 
       {(user.is_staff || user.is_superuser) && (
@@ -152,6 +152,22 @@ export default function Articles() {
               </p>
               <p><strong>Code QR :</strong> {articleSelectionne.qr_code || '—'}</p>
               <p><strong>Détenteur :</strong> {articleSelectionne.entite_actuelle_nom || 'CAME'}</p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+              <img
+                src={api.qrSvgUrl(articleSelectionne.id)}
+                alt={`Code QR de ${articleSelectionne.ref_article}`}
+                width="120"
+                height="120"
+              />
+              <a
+                className="btn"
+                href={api.etiquettesQrUrl({ ids: articleSelectionne.id })}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Imprimer l’étiquette QR
+              </a>
             </div>
 
             <h3 style={{ marginTop: '1.5rem' }}>Mouvements et traçabilité</h3>
@@ -245,6 +261,7 @@ export default function Articles() {
                   <th>Statut</th>
                   <th>Détenteur</th>
                   <th>QR code</th>
+                  <th>Étiquette</th>
                 </tr>
               </thead>
               <tbody>
@@ -285,6 +302,16 @@ export default function Articles() {
                     </td>
                     <td>{a.entite_actuelle_nom || 'CAME'}</td>
                     <td>{a.qr_code || '—'}</td>
+                    <td>
+                      <a
+                        className="btn btn-sm"
+                        href={api.etiquettesQrUrl({ ids: a.id })}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Imprimer QR
+                      </a>
+                    </td>
                   </tr>
                 ))}
               </tbody>

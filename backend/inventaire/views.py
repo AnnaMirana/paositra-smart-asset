@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import ProtectedError
+from django.db.models import ProtectedError, Q
 from django.http import HttpResponse, FileResponse, Http404
 import mimetypes
 from io import BytesIO
@@ -25,7 +25,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.db import transaction
 
-from . import services
+from . import etiquettes, services
 from .emails import envoyer_email
 from .models import (
     Article, BonSortie, Categorie, Entite, Entree, Fournisseur, Intervient,
@@ -110,62 +110,118 @@ def _exiger_roles(request, *roles):
         raise PermissionDenied('Votre rôle ne permet pas cette action.')
 
 
+def _exiger_roles_strict(request, *roles):
+    """Exige exactement l'un des rôles demandés, sans exemption administrateur."""
+    user = request.user
+    if not user.is_authenticated or not getattr(user, 'actif', True):
+        from rest_framework.exceptions import PermissionDenied
+        raise PermissionDenied('Compte inactif ou non authentifié.')
+    if _role(user) not in roles:
+        from rest_framework.exceptions import PermissionDenied
+        raise PermissionDenied('Votre rôle ne permet pas cette action.')
+
+
+def _nom_utilisateur_export(utilisateur):
+    if not utilisateur:
+        return ''
+    return utilisateur.get_full_name().strip() or utilisateur.username
+
+
+def _stock_reserve_export(type_article):
+    if not hasattr(type_article, '_stock_reserve_export'):
+        type_article._stock_reserve_export = services.stock_reserve(type_article)
+    return type_article._stock_reserve_export
+
+
 class ExporterMixin:
     """Exports Excel/PDF basés sur le queryset déjà filtré par les permissions."""
+    export_columns = ()
+    export_title = 'Export de données'
+    noms_filtres_export = {
+        'article': 'Article',
+        'bon_sortie': 'Bon de sortie',
+        'categorie': 'Catégorie',
+        'entite': 'Entité',
+        'etat_ligne': 'État',
+        'gestion_individuelle': 'Suivi individualisé',
+        'ligne_entree': 'Entrée',
+        'ligne_bsortie': 'Ligne du bon',
+        'nature': 'Nature',
+        'probleme': 'Problème',
+        'search': 'Recherche',
+        'statut': 'Statut',
+        'type_article': 'Type d’article',
+        'type_mouvement': 'Type de mouvement',
+    }
+
+    def _filtres_export(self):
+        filtres = {}
+        resolutions = {
+            'categorie': (Categorie, 'nom_categorie'),
+            'entite': (Entite, None),
+            'probleme': (ProblemeReparation, 'libelle'),
+            'type_article': (TypeArticle, 'nom_type_article'),
+        }
+        for cle, valeur in self.request.query_params.items():
+            if cle not in self.noms_filtres_export or not valeur:
+                continue
+            modele = resolutions.get(cle)
+            if modele:
+                classe, champ = modele
+                try:
+                    recherche = classe.objects.filter(pk=valeur)
+                    affichage = (
+                        str(recherche.first()) if champ is None
+                        else recherche.values_list(champ, flat=True).first()
+                    )
+                    if affichage:
+                        valeur = affichage
+                except (TypeError, ValueError):
+                    pass
+            filtres[self.noms_filtres_export[cle]] = valeur
+        return filtres
+
     def _lignes_export(self):
-        serializer = self.get_serializer(self.filter_queryset(self.get_queryset()), many=True)
-        data = serializer.data
-        if not data:
-            return ['Aucun résultat'], []
-        colonnes = list(data[0].keys())
-        def valeur_export(value):
-            texte = str(value if value is not None else '')
-            # Évite l'injection de formules Excel via les valeurs textuelles.
-            if texte.startswith(('=', '+', '-', '@')):
-                texte = "'" + texte
-            return texte
-        lignes = [[valeur_export(item.get(c, '')) for c in colonnes] for item in data]
+        if not self.export_columns:
+            raise NotImplementedError(
+                f'{self.__class__.__name__} doit définir ses colonnes métier exportables.'
+            )
+        queryset = self.filter_queryset(self.get_queryset())
+        colonnes = [nom for nom, _ in self.export_columns]
+        lignes = []
+        for obj in queryset:
+            ligne = []
+            for _, extracteur in self.export_columns:
+                ligne.append(
+                    getattr(self, extracteur)(obj)
+                    if isinstance(extracteur, str)
+                    else extracteur(obj)
+                )
+            lignes.append(ligne)
+        if not lignes:
+            lignes = [['Aucun enregistrement'] + [''] * (len(colonnes) - 1)]
         return colonnes, lignes
 
     @action(detail=False, methods=['get'], url_path='export-excel')
     def export_excel(self, request):
-        from openpyxl import Workbook
         colonnes, lignes = self._lignes_export()
-        wb = Workbook()
-        ws = wb.active
-        ws.title = 'Export'
-        ws.append(colonnes)
-        for ligne in lignes:
-            ws.append(ligne)
-        for col in ws.columns:
-            largeur = min(max(max(len(str(c.value or '')) for c in col) + 2, 12), 45)
-            ws.column_dimensions[col[0].column_letter].width = largeur
-        response = HttpResponse(content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        contenu = etiquettes.generer_excel_export_liste(
+            self.export_title, colonnes, lignes, self._filtres_export(),
+        )
+        response = HttpResponse(
+            contenu,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
         response['Content-Disposition'] = f'attachment; filename="{self.basename if hasattr(self, "basename") else "export"}.xlsx"'
-        wb.save(response)
         return response
 
     @action(detail=False, methods=['get'], url_path='export-pdf')
     def export_pdf(self, request):
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import landscape, A4
-        from reportlab.lib.styles import getSampleStyleSheet
-        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-        from reportlab.lib.units import mm
-        from io import BytesIO
         colonnes, lignes = self._lignes_export()
-        buffer = BytesIO()
-        doc = SimpleDocTemplate(buffer, pagesize=landscape(A4), rightMargin=10*mm, leftMargin=10*mm)
-        styles = getSampleStyleSheet()
-        contenu = [Paragraph('PAOSITRA SMART ASSET — Export', styles['Title']), Spacer(1, 6*mm)]
-        def pdf_safe(value):
-            return str(value).encode('latin-1', 'replace').decode('latin-1')
-        data = [[pdf_safe(c) for c in colonnes]] + [[pdf_safe(v) for v in ligne] for ligne in lignes]
-        table = Table(data, repeatRows=1)
-        table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#17365D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('GRID',(0,0),(-1,-1),0.35,colors.grey),('FONTSIZE',(0,0),(-1,-1),7),('VALIGN',(0,0),(-1,-1),'TOP'),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white, colors.HexColor('#EEF3F8')])]))
-        contenu.append(table)
-        doc.build(contenu)
-        response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+        pdf = etiquettes.generer_pdf_export_liste(
+            self.export_title, colonnes, lignes, self._filtres_export(),
+        )
+        response = HttpResponse(pdf, content_type='application/pdf')
         response['Content-Disposition'] = f'attachment; filename="{self.basename if hasattr(self, "basename") else "export"}.pdf"'
         return response
 
@@ -188,6 +244,10 @@ class CategorieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelVi
     queryset = Categorie.objects.all().order_by('nom_categorie')
     serializer_class = CategorieSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Catégories'
+    export_columns = (
+        ('Catégorie', lambda obj: obj.nom_categorie),
+    )
 
     def _controle_ecriture(self):
         if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -202,6 +262,11 @@ class FournisseurViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.Model
     queryset = Fournisseur.objects.all().order_by('nom_fournisseur')
     serializer_class = FournisseurSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Fournisseurs'
+    export_columns = (
+        ('Fournisseur', lambda obj: obj.nom_fournisseur),
+        ('Informations', lambda obj: obj.informations or ''),
+    )
 
     def _controle_ecriture(self):
         if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -216,6 +281,12 @@ class EntiteViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewS
     queryset = Entite.objects.all().order_by('nom_entite')
     serializer_class = EntiteSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Entités'
+    export_columns = (
+        ('Lieu', lambda obj: obj.nom_entite),
+        ('Service', lambda obj: obj.sigle_entite),
+        ('Type', lambda obj: obj.get_type_entite_display()),
+    )
 
     def _controle_ecriture(self):
         if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -230,9 +301,21 @@ class EntiteViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewS
 
 
 class TypeArticleViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewSet):
-    queryset = TypeArticle.objects.all().order_by('nom_type_article')
+    queryset = TypeArticle.objects.select_related('categorie').all().order_by('nom_type_article')
     serializer_class = TypeArticleSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Types d’articles et stock'
+    export_columns = (
+        ('Type d’article', lambda obj: obj.nom_type_article),
+        ('Catégorie', lambda obj: obj.categorie.nom_categorie),
+        ('Marque', lambda obj: obj.marque or ''),
+        ('Nature', lambda obj: obj.get_nature_display()),
+        ('Suivi individualisé', lambda obj: 'Oui' if obj.gestion_individuelle else 'Non'),
+        ('Stock physique', lambda obj: obj.quantite_stock),
+        ('Stock réservé', _stock_reserve_export),
+        ('Stock disponible', lambda obj: obj.quantite_stock - _stock_reserve_export(obj)),
+        ('Expiration', lambda obj: obj.date_expiration),
+    )
 
     def _controle_ecriture(self):
         if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -242,7 +325,7 @@ class TypeArticleViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.Model
         super().initial(request, *args, **kwargs)
         self._controle_ecriture()
         if (
-            getattr(self, 'action', None) in ('stock', 'export_excel', 'export_pdf')
+            getattr(self, 'action', None) in ('stock', 'references_came', 'export_excel', 'export_pdf')
             and _role(request.user) == 'demandeur'
             and not _est_admin(request.user)
         ):
@@ -253,22 +336,17 @@ class TypeArticleViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.Model
             )
 
     def get_queryset(self):
-        return _filtrer(
+        queryset = _filtrer(
             super().get_queryset(), self.request,
             ['categorie', 'gestion_individuelle', 'nature'],
         )
-
-    def _lignes_export(self):
-        types = self.filter_queryset(self.get_queryset())
-        colonnes = ['id', 'nom_type_article', 'categorie', 'marque', 'gestion_individuelle',
-                    'stock_physique', 'stock_reserve', 'stock_disponible_pour_autorisation']
-        lignes = []
-        for t in types:
-            reserve = services.stock_reserve(t)
-            lignes.append([str(t.id), t.nom_type_article, t.categorie.nom_categorie, t.marque or '',
-                           'Oui' if t.gestion_individuelle else 'Non', str(t.quantite_stock), str(reserve),
-                           str(t.quantite_stock - reserve)])
-        return colonnes, lignes
+        recherche = (self.request.query_params.get('search') or '').strip()
+        if recherche:
+            queryset = queryset.filter(
+                Q(nom_type_article__icontains=recherche)
+                | Q(marque__icontains=recherche)
+            )
+        return queryset
 
     @action(detail=True, methods=['get'])
     def stock(self, request, pk=None):
@@ -282,6 +360,33 @@ class TypeArticleViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.Model
             'stock_disponible_pour_autorisation': type_article.quantite_stock - reserve,
         })
 
+    @action(detail=True, methods=['get'], url_path='references-came')
+    def references_came(self, request, pk=None):
+        """Liste simple des références actuellement présentes au stock CAME."""
+        type_article = self.get_object()
+        if not type_article.gestion_individuelle:
+            return Response({
+                'type_article': type_article.nom_type_article,
+                'gestion_individuelle': False,
+                'references': [],
+            })
+        references = list(
+            Article.objects
+            .filter(
+                type_article=type_article,
+                statut='en_stock',
+                entite_actuelle__isnull=True,
+            )
+            .order_by('ref_article', 'id')
+            .values('id', 'ref_article', 'qr_code')
+        )
+        return Response({
+            'type_article': type_article.nom_type_article,
+            'gestion_individuelle': True,
+            'count': len(references),
+            'references': references,
+        })
+
 
 class ArticleViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     # Lecture seule : un Article naît toujours d'une entrée (services.enregistrer_ligne_entree).
@@ -290,6 +395,17 @@ class ArticleViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     ).order_by('id')
     serializer_class = ArticleSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Articles'
+    export_columns = (
+        ('Référence', lambda obj: obj.ref_article),
+        ('N° de série', lambda obj: obj.num_serie or ''),
+        ('Type d’article', lambda obj: obj.type_article.nom_type_article),
+        ('Catégorie', lambda obj: obj.type_article.categorie.nom_categorie),
+        ('Statut', lambda obj: obj.get_statut_display()),
+        ('Lieu détenteur', lambda obj: obj.entite_actuelle.nom_entite if obj.entite_actuelle else 'CAME'),
+        ('Service détenteur', lambda obj: obj.entite_actuelle.sigle_entite if obj.entite_actuelle else ''),
+        ('Expiration', lambda obj: obj.date_expiration_effective),
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -299,10 +415,100 @@ class ArticleViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
             if len(ids) != 1:
                 return qs.none()
             qs = qs.filter(entite_actuelle_id=ids[0])
-        return _filtrer(
+        qs = _filtrer(
             qs, self.request,
-            ['type_article', 'statut', 'entite_actuelle'],
+            ['type_article', 'statut', 'entite_actuelle', 'ligne_entree'],
         )
+        recherche = (self.request.query_params.get('search') or '').strip()
+        if recherche:
+            qs = qs.filter(
+                Q(ref_article__icontains=recherche)
+                | Q(num_serie__icontains=recherche)
+                | Q(cle_licence__icontains=recherche)
+                | Q(qr_code__icontains=recherche)
+                | Q(entite_actuelle__nom_entite__icontains=recherche)
+            )
+        return qs
+
+    @action(detail=True, methods=['get'], url_path='qr-svg')
+    def qr_svg(self, request, pk=None):
+        article = self.get_object()
+        valeur = (article.ref_article or '').strip()
+        if not valeur:
+            raise Http404('Code QR indisponible pour cet article.')
+        svg = etiquettes.generer_qr_svg(valeur)
+        return HttpResponse(svg, content_type='image/svg+xml')
+
+    @action(detail=False, methods=['get'], url_path='etiquettes-qr')
+    def etiquettes_qr(self, request):
+        qs = self.get_queryset().filter(type_article__gestion_individuelle=True)
+        ids_brut = (request.query_params.get('ids') or '').strip()
+        if ids_brut:
+            try:
+                ids = [int(x) for x in ids_brut.split(',') if x.strip()]
+            except ValueError:
+                raise DRFValidationError({'ids': 'Liste d’identifiants invalide.'})
+            qs = qs.filter(pk__in=ids)
+        entree_id = request.query_params.get('entree')
+        if entree_id:
+            qs = qs.filter(ligne_entree__entree_id=entree_id)
+        articles = list(qs.order_by('type_article__nom_type_article', 'ref_article', 'id'))
+        if not articles:
+            return Response(
+                {'erreur': "Aucun article individualisé trouvé pour l'impression des étiquettes."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        pdf = etiquettes.generer_pdf_etiquettes_qr(articles)
+        response = HttpResponse(pdf, content_type='application/pdf')
+        response['Content-Disposition'] = 'inline; filename="etiquettes-qr.pdf"'
+        return response
+
+    @action(detail=False, methods=['get'], url_path='scanner')
+    def scanner(self, request):
+        code = (request.query_params.get('code') or '').strip()
+        if not code:
+            raise DRFValidationError({'code': 'Saisissez ou scannez un code QR.'})
+        article = (
+            Article.objects
+            .select_related('type_article__categorie', 'entite_actuelle')
+            .filter(qr_code__iexact=code)
+            .first()
+        )
+        if article is None:
+            article = (
+                Article.objects
+                .select_related('type_article__categorie', 'entite_actuelle')
+                .filter(ref_article__iexact=code)
+                .first()
+            )
+        if article is None:
+            return Response(
+                {'erreur': f"Aucun article trouvé pour le code « {code} »."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if not self.get_queryset().filter(pk=article.pk).exists():
+            return Response(
+                {'erreur': "Vous n'êtes pas autorisé à consulter la fiche de cet article."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        mouvements_qs = Mouvement.objects.filter(article=article).order_by('-date_mouvement', '-id')
+        user = request.user
+        if _role(user) == 'demandeur' and not _est_admin(user):
+            entite_ids = list(user.entites.values_list('id', flat=True))
+            mouvements_qs = mouvements_qs.filter(entite_id__in=entite_ids)
+        return Response({
+            'article': ArticleSerializer(article, context={'request': request}).data,
+            'mouvements': MouvementSerializer(mouvements_qs, many=True, context={'request': request}).data,
+        })
+
+    @action(detail=False, methods=['post'], url_path='generer-qr-manquants')
+    def generer_qr_manquants(self, request):
+        _exiger_roles(request, 'admin')
+        verifier = request.query_params.get('verifier') in ('1', 'true', 'oui') or bool(
+            request.data.get('dry_run')
+        )
+        rapport = services.generer_qr_retroactifs(dry_run=verifier)
+        return Response(rapport)
 
 
 # ----- Entrées -----
@@ -310,9 +516,25 @@ class ArticleViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
 class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                     mixins.ListModelMixin, viewsets.GenericViewSet):
     # Pas de suppression : une entrée a modifié le stock (jamais de suppression, correction tracée).
-    queryset = Entree.objects.all().order_by('-id')
+    queryset = Entree.objects.select_related(
+        'fournisseur', 'utilisateur', 'reception_confirmee_par',
+    ).prefetch_related('lignes__type_article', 'lignes__articles').order_by('-id')
     serializer_class = EntreeSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Entrées en stock'
+    export_columns = (
+        ('Référence', lambda obj: obj.ref_entree),
+        ('Date d’arrivée', lambda obj: obj.date_entree),
+        ('Origine', lambda obj: obj.get_origine_display()),
+        ('Fournisseur', lambda obj: obj.fournisseur.nom_fournisseur if obj.fournisseur else '—'),
+        ('Statut', lambda obj: obj.get_statut_display()),
+        ('Enregistrée par', lambda obj: _nom_utilisateur_export(obj.utilisateur)),
+        ('Réception confirmée par', lambda obj: _nom_utilisateur_export(obj.reception_confirmee_par)),
+        ('Type d’article', None),
+        ('Quantité attendue', None),
+        ('Quantité reçue', None),
+        ('Référence reçue / suivi', None),
+    )
     parser_classes = [JSONParser, FormParser, MultiPartParser]
 
     def initial(self, request, *args, **kwargs):
@@ -326,6 +548,43 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
             return qs.none()
         return qs
 
+    def _lignes_export(self):
+        colonnes = [nom for nom, _ in self.export_columns]
+        lignes = []
+        queryset = self.filter_queryset(self.get_queryset())
+        for entree in queryset:
+            base = [
+                entree.ref_entree,
+                entree.date_entree,
+                entree.get_origine_display(),
+                entree.fournisseur.nom_fournisseur if entree.fournisseur else '—',
+                entree.get_statut_display(),
+                _nom_utilisateur_export(entree.utilisateur),
+                _nom_utilisateur_export(entree.reception_confirmee_par),
+            ]
+            lignes_entree = list(entree.lignes.all())
+            if not lignes_entree:
+                lignes.append(base + ['', '', '', ''])
+                continue
+            for ligne in lignes_entree:
+                articles = list(ligne.articles.all().order_by('ref_article'))
+                references = [article.ref_article for article in articles]
+                if not references:
+                    references = [
+                        'Suivi par quantité' if not ligne.type_article.gestion_individuelle
+                        else 'Aucune référence reçue',
+                    ]
+                for reference in references:
+                    lignes.append(base + [
+                        ligne.type_article.nom_type_article,
+                        ligne.quantite,
+                        ligne.quantite_recue,
+                        reference,
+                    ])
+        if not lignes:
+            lignes = [['Aucun enregistrement'] + [''] * (len(colonnes) - 1)]
+        return colonnes, lignes
+
     def perform_create(self, serializer):
         serializer.save(utilisateur=self.request.user)
 
@@ -338,6 +597,10 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
     def televerser_document(self, request, pk=None):
         _exiger_roles(request, 'agent_came')
         entree = self.get_object()
+        if entree.document_fichier:
+            raise DRFValidationError({
+                'document_fichier': "Un document justificatif est déjà enregistré pour cette entrée et ne peut pas être remplacé."
+            })
         fichier = request.FILES.get('document_fichier')
         if not fichier:
             raise DRFValidationError({'document_fichier': 'Choisissez le document de l’entrée.'})
@@ -345,6 +608,25 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
         entree.document_fichier = fichier
         entree.save(update_fields=['document_fichier'])
         return Response(EntreeSerializer(entree, context={'request': request}).data)
+
+    @action(detail=True, methods=['get'], url_path='imprimer-pdf')
+    def imprimer_pdf(self, request, pk=None):
+        entree = self.get_object()
+        pdf = etiquettes.generer_pdf_entree(entree)
+        response = HttpResponse(pdf, content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="entree-{entree.id}.pdf"'
+        return response
+
+    @action(detail=True, methods=['get'], url_path='imprimer-excel')
+    def imprimer_excel(self, request, pk=None):
+        entree = self.get_object()
+        contenu = etiquettes.generer_excel_entree(entree)
+        response = HttpResponse(
+            contenu,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = f'attachment; filename="entree-{entree.id}.xlsx"'
+        return response
 
     @action(detail=True, methods=['post'], serializer_class=LigneEntreeInputSerializer)
     @gerer_erreurs_metier
@@ -427,11 +709,68 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
 # ----- Bons de sortie (workflow) -----
 
 class BonSortieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelViewSet):
-    queryset = BonSortie.objects.prefetch_related('sorties').all().order_by('-id')
+    queryset = BonSortie.objects.select_related(
+        'entite', 'utilisateur', 'autorite_choisie_par',
+    ).prefetch_related(
+        'sorties', 'lignes__type_article', 'lignes__lignes_sortie',
+    ).all().order_by('-id')
     serializer_class = BonSortieSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Bons de sortie'
+    export_columns = (
+        ('Référence', lambda obj: obj.reference_bs),
+        ('Date', lambda obj: obj.date_bs),
+        ('Lieu', lambda obj: obj.entite.nom_entite),
+        ('Service', lambda obj: obj.entite.sigle_entite),
+        ('Type d’entité', lambda obj: obj.entite.get_type_entite_display()),
+        ('Demandeur', lambda obj: _nom_utilisateur_export(obj.utilisateur)),
+        ('Statut', lambda obj: obj.get_statut_display()),
+        ('Autorité désignée', lambda obj: obj.get_autorite_choisie_display() if obj.autorite_choisie else '—'),
+        ('Type d’article', None),
+        ('Quantité demandée', None),
+        ('Quantité proposée DSID', None),
+        ('Quantité validée', None),
+        ('Quantité livrée', None),
+        ('État de la ligne', None),
+    )
 
     parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+    def _lignes_export(self):
+        colonnes = [nom for nom, _ in self.export_columns]
+        lignes = []
+        queryset = self.filter_queryset(self.get_queryset())
+        for bon in queryset:
+            base = [
+                bon.reference_bs,
+                bon.date_bs,
+                bon.entite.nom_entite,
+                bon.entite.sigle_entite,
+                bon.entite.get_type_entite_display(),
+                _nom_utilisateur_export(bon.utilisateur),
+                bon.get_statut_display(),
+                bon.get_autorite_choisie_display() if bon.autorite_choisie else '—',
+            ]
+            lignes_bon = list(bon.lignes.all().order_by('id'))
+            if not lignes_bon:
+                lignes.append(base + ['', '', '', '', '', ''])
+                continue
+            for ligne in lignes_bon:
+                quantite_livree = sum(
+                    sortie.quantite_livree
+                    for sortie in ligne.lignes_sortie.all()
+                )
+                lignes.append(base + [
+                    ligne.type_article.nom_type_article,
+                    ligne.quantite_demandee,
+                    ligne.quantite_autorisee,
+                    ligne.quantite_validee,
+                    quantite_livree,
+                    ligne.get_etat_ligne_display(),
+                ])
+        if not lignes:
+            lignes = [['Aucun enregistrement'] + [''] * (len(colonnes) - 1)]
+        return colonnes, lignes
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -515,6 +854,10 @@ class BonSortieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelVi
         if not _est_admin(request.user) and (bs.utilisateur_id != request.user.id or _role(request.user) not in ('demandeur', 'agent_direction')):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied('Seul le demandeur créateur peut déposer le justificatif du bon.')
+        if bs.document_fichier:
+            raise DRFValidationError({
+                'document_fichier': "Un justificatif est déjà enregistré pour ce bon de sortie et ne peut pas être remplacé."
+            })
         fichier = request.FILES.get('document_fichier')
         if not fichier:
             raise DRFValidationError({'document_fichier': 'Choisissez un fichier.'})
@@ -522,6 +865,25 @@ class BonSortieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelVi
         bs.document_fichier = fichier
         bs.save(update_fields=['document_fichier'])
         return Response(BonSortieSerializer(bs, context={'request': request}).data)
+
+    @action(detail=True, methods=['get'], url_path='imprimer-pdf')
+    def imprimer_pdf(self, request, pk=None):
+        bs = self.get_object()
+        pdf = etiquettes.generer_pdf_bon_sortie(bs)
+        response = HttpResponse(pdf, content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="bon-sortie-{bs.id}.pdf"'
+        return response
+
+    @action(detail=True, methods=['get'], url_path='imprimer-excel')
+    def imprimer_excel(self, request, pk=None):
+        bs = self.get_object()
+        contenu = etiquettes.generer_excel_bon_sortie(bs)
+        response = HttpResponse(
+            contenu,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = f'attachment; filename="bon-sortie-{bs.id}.xlsx"'
+        return response
 
     @action(detail=True, methods=['post'], serializer_class=BonSortieSerializer)
     @gerer_erreurs_metier
@@ -547,6 +909,16 @@ class LigneBSortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     queryset = LigneBSortie.objects.select_related('bon_sortie', 'type_article').order_by('id')
     serializer_class = LigneBSortieSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Lignes des bons de sortie'
+    export_columns = (
+        ('Bon de sortie', lambda obj: obj.bon_sortie.reference_bs),
+        ('Type d’article', lambda obj: obj.type_article.nom_type_article),
+        ('Quantité demandée', lambda obj: obj.quantite_demandee),
+        ('Quantité proposée DSID', lambda obj: obj.quantite_autorisee),
+        ('Quantité validée', lambda obj: obj.quantite_validee),
+        ('Quantité livrée', lambda obj: sum(l.quantite_livree for l in obj.lignes_sortie.all())),
+        ('État', lambda obj: obj.get_etat_ligne_display()),
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -593,9 +965,21 @@ class LigneBSortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
 
 class IntervientViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     """Historique des décisions de l’autorité (et anciennes validations conservées), en lecture seule."""
-    queryset = Intervient.objects.all().order_by('-date_intervention')
+    queryset = Intervient.objects.select_related(
+        'ligne_bsortie__bon_sortie', 'ligne_bsortie__type_article', 'utilisateur',
+    ).all().order_by('-date_intervention')
     serializer_class = IntervientSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Décisions des bons de sortie'
+    export_columns = (
+        ('Bon de sortie', lambda obj: obj.ligne_bsortie.bon_sortie.reference_bs),
+        ('Type d’article', lambda obj: obj.ligne_bsortie.type_article.nom_type_article),
+        ('Étape', lambda obj: obj.get_role_intervention_display()),
+        ('Intervenant', lambda obj: _nom_utilisateur_export(obj.utilisateur)),
+        ('Quantité décidée', lambda obj: obj.quantite_decidee),
+        ('Motif', lambda obj: obj.motif or ''),
+        ('Date de décision', lambda obj: obj.date_intervention),
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -617,9 +1001,27 @@ class IntervientViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
 
 class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     # Lecture seule : une Sortie ne se crée que par /sorties/effectuer/ (BS validé uniquement).
-    queryset = Sortie.objects.all().order_by('-id')
+    queryset = Sortie.objects.select_related(
+        'bon_sortie__entite',
+    ).prefetch_related('articles', 'lignes__type_article').all().order_by('-id')
     serializer_class = SortieSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Sorties physiques'
+    export_columns = (
+        ('Référence de sortie', lambda obj: obj.ref_sortie),
+        ('Date', lambda obj: obj.date_sortie),
+        ('Bon de sortie', lambda obj: obj.bon_sortie.reference_bs),
+        ('Lieu', lambda obj: obj.bon_sortie.entite.nom_entite),
+        ('Service', lambda obj: obj.bon_sortie.entite.sigle_entite),
+        ('Quantité remise', lambda obj: obj.quantite),
+        ('Articles remis', lambda obj: ', '.join(
+            obj.articles.all().order_by('ref_article').values_list('ref_article', flat=True)
+        )),
+        ('Détail par type', lambda obj: ', '.join(
+            f'{ligne.type_article.nom_type_article} ({ligne.quantite_livree})'
+            for ligne in obj.lignes.all()
+        )),
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -664,7 +1066,7 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
                 'stock_physique': t.quantite_stock,
                 'articles_disponibles': articles,
             })
-        return Response({'bon_sortie': bon.id, 'reference_bs': bon.reference_bs, 'demandeur': bon.utilisateur.get_full_name(), 'entite': bon.entite.nom_entite, 'lignes': resultat})
+        return Response({'bon_sortie': bon.id, 'reference_bs': bon.reference_bs, 'demandeur': bon.utilisateur.get_full_name(), 'entite': str(bon.entite), 'lignes': resultat})
 
     @action(detail=False, methods=['post'], serializer_class=SortieInputSerializer, parser_classes=[JSONParser, FormParser, MultiPartParser])
     @gerer_erreurs_metier
@@ -723,12 +1125,17 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
                 f" le {timezone.localtime(decision.date_intervention):%d/%m/%Y %H:%M}"
             )
         elements = [
-            Paragraph('<b>PAOSITRA MALAGASY</b>', styles['Title']),
+                etiquettes._entete_export_pdf(
+                    f'Bon de sortie physique — {sortie.ref_sortie}',
+                    timezone.now(),
+                    largeur=doc.width,
+                ),
+                Spacer(1, 5*mm),
             Paragraph('<b>BON DE SORTIE PHYSIQUE</b>', styles['Heading1']),
             Paragraph(f"Référence : {escape(sortie.ref_sortie)}", styles['Normal']),
             Paragraph(f"Bon de demande : {escape(bs.reference_bs)}", styles['Normal']),
             Paragraph(f"Date de sortie : {sortie.date_sortie:%d/%m/%Y}", styles['Normal']),
-            Paragraph(f"Entité bénéficiaire : {escape(bs.entite.nom_entite)}", styles['Normal']),
+            Paragraph(f"Entité bénéficiaire : {escape(str(bs.entite))}", styles['Normal']),
             Paragraph(f"Demandeur : {escape(nom_receptionnaire)}", styles['Normal']),
             Paragraph(f"Autorité désignée : {escape(autorite)}", styles['Normal']),
         ]
@@ -759,7 +1166,11 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
         ], colWidths=[85*mm, 85*mm], rowHeights=[None, None, None, None, 38*mm])
         signatures.setStyle(TableStyle([('GRID',(0,0),(-1,-1),0.5,colors.HexColor('#94a3b8')),('BACKGROUND',(0,0),(-1,0),colors.HexColor('#f1f5f9')),('PADDING',(0,0),(-1,-1),7),('VALIGN',(0,0),(-1,-1),'TOP')]))
         elements.append(signatures)
-        doc.build(elements)
+        doc.build(
+            elements,
+            onFirstPage=etiquettes._pied_page_pdf,
+            onLaterPages=etiquettes._pied_page_pdf,
+        )
         buffer.seek(0)
         response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
         response['Content-Disposition'] = f'inline; filename="bon-physique-{sortie.id}.pdf"'
@@ -786,6 +1197,10 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     def televerser_preuve(self, request, pk=None):
         _exiger_roles(request, 'agent_came')
         sortie = self.get_object()
+        if sortie.document_livraison:
+            raise DRFValidationError({
+                'document_livraison': "Une preuve signée est déjà enregistrée pour cette sortie et ne peut pas être remplacée."
+            })
         fichier = request.FILES.get('document_livraison')
         if not fichier:
             raise DRFValidationError({'document_livraison': 'Choisissez le justificatif de livraison.'})
@@ -797,9 +1212,29 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
 
 class MouvementViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     # Lecture seule : un Mouvement est toujours la conséquence d'une opération (entrée, sortie...).
-    queryset = Mouvement.objects.all().order_by('-date_mouvement', '-id')
+    queryset = Mouvement.objects.select_related(
+        'article__type_article__categorie', 'type_article__categorie', 'entite', 'utilisateur',
+    ).all().order_by('-date_mouvement', '-id')
     serializer_class = MouvementSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Mouvements de stock'
+    export_columns = (
+        ('Date et heure', lambda obj: obj.date_mouvement),
+        ('Mouvement', lambda obj: obj.get_type_mouvement_display()),
+        ('Article / type', lambda obj: (
+            obj.article.ref_article if obj.article
+            else obj.type_article.nom_type_article if obj.type_article else '—'
+        )),
+        ('Catégorie', lambda obj: (
+            obj.article.type_article.categorie.nom_categorie if obj.article
+            else obj.type_article.categorie.nom_categorie if obj.type_article else '—'
+        )),
+        ('Quantité', lambda obj: 1 if obj.article else obj.quantite),
+        ('Lieu', lambda obj: obj.entite.nom_entite if obj.entite else 'CAME'),
+        ('Service', lambda obj: obj.entite.sigle_entite if obj.entite else ''),
+        ('Enregistré par', lambda obj: obj.utilisateur_nom_saisi or _nom_utilisateur_export(obj.utilisateur)),
+        ('Référence opération', lambda obj: obj.operation_ref or ''),
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -820,6 +1255,16 @@ class ProblemeReparationViewSet(ExporterMixin, SuppressionProtegeeMixin, viewset
     ).order_by('type_article_id', 'ordre', 'libelle')
     serializer_class = ProblemeReparationSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Catalogue des problèmes de réparation'
+    export_columns = (
+        ('Type d’article', lambda obj: obj.type_article.nom_type_article),
+        ('Problème', lambda obj: obj.libelle),
+        ('Ordre', lambda obj: obj.ordre),
+        ('Actif', lambda obj: 'Oui' if obj.actif else 'Non'),
+        ('Solutions associées', lambda obj: ', '.join(
+            solution.libelle for solution in obj.solutions.all().order_by('ordre', 'libelle')
+        )),
+    )
 
     def _controle_ecriture(self):
         if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -840,6 +1285,15 @@ class SolutionReparationViewSet(ExporterMixin, SuppressionProtegeeMixin, viewset
     )
     serializer_class = SolutionReparationSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Solutions de réparation'
+    export_columns = (
+        ('Type d’article', lambda obj: obj.probleme.type_article.nom_type_article),
+        ('Problème', lambda obj: obj.probleme.libelle),
+        ('Solution', lambda obj: obj.libelle),
+        ('Type d’action', lambda obj: obj.get_type_action_display()),
+        ('Ordre', lambda obj: obj.ordre),
+        ('Actif', lambda obj: 'Oui' if obj.actif else 'Non'),
+    )
 
     def _controle_ecriture(self):
         if self.request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -863,6 +1317,41 @@ class ReparationViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     ).prefetch_related('problemes_signales').order_by('-date_envoi', '-id')
     serializer_class = ReparationSerializer
     permission_classes = [IsAuthenticated]
+    export_title = 'Dossiers de réparation'
+    export_columns = (
+        ('Référence réparation', lambda obj: obj.ref_reparation),
+        ('Référence article', lambda obj: obj.article.ref_article),
+        ('Type d’article', lambda obj: obj.article.type_article.nom_type_article),
+        ('Lieu d’origine', lambda obj: obj.entite_origine.nom_entite if obj.entite_origine else 'CAME'),
+        ('Service d’origine', lambda obj: obj.entite_origine.sigle_entite if obj.entite_origine else ''),
+        ('Motif', lambda obj: obj.motif),
+        ('Problèmes signalés', lambda obj: ', '.join(
+            probleme.libelle for probleme in obj.problemes_signales.all()
+        )),
+        ('Problème constaté', lambda obj: obj.probleme_constate.libelle if obj.probleme_constate else ''),
+        ('Solution proposée', lambda obj: obj.solution_proposee.libelle if obj.solution_proposee else ''),
+        ('Diagnostic', lambda obj: obj.get_diagnostic_confirme_display()),
+        ('Diagnostic de maintenance', lambda obj: obj.diagnostic_agent or ''),
+        ('Décision', '_decision_export'),
+        ('Raisons de la décision', '_raisons_decision_export'),
+        ('Décision partagée', lambda obj: 'Oui' if obj.decision_partagee else 'Non'),
+        ('Prestataire', lambda obj: obj.prestataire or ''),
+        ('État', lambda obj: obj.get_etat_display()),
+        ('Envoyée le', lambda obj: obj.date_envoi),
+        ('Retour le', lambda obj: obj.date_retour),
+        ('Commentaire', lambda obj: obj.commentaire or ''),
+        ('Motif du retour', lambda obj: obj.motif_retour or ''),
+    )
+
+    def _decision_export(self, reparation):
+        if not reparation.decision_partagee and _role(self.request.user) != 'agent_maintenance':
+            return ''
+        return reparation.get_decision_display() if reparation.decision else ''
+
+    def _raisons_decision_export(self, reparation):
+        if not reparation.decision_partagee and _role(self.request.user) != 'agent_maintenance':
+            return ''
+        return reparation.decision_raisons or ''
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -895,6 +1384,7 @@ class ReparationViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'])
     def analyse(self, request, pk=None):
         """Analyse du moteur : solutions connues, récidive et décision proposée."""
+        _exiger_roles_strict(request, 'agent_maintenance')
         return Response(services.analyser_reparation(self.get_object()))
 
     @action(detail=True, methods=['post'], serializer_class=DiagnosticReparationInputSerializer)
@@ -969,8 +1459,12 @@ class ReparationViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='televerser-document', parser_classes=[MultiPartParser, FormParser])
     def televerser_document(self, request, pk=None):
-        _exiger_roles(request, 'agent_maintenance')
+        _exiger_roles_strict(request, 'agent_maintenance')
         reparation = self.get_object()
+        if reparation.document_fichier:
+            raise DRFValidationError({
+                'document_fichier': "Un justificatif est déjà enregistré pour cette réparation et ne peut pas être remplacé."
+            })
         fichier = request.FILES.get('document_fichier')
         if not fichier:
             raise DRFValidationError({'document_fichier': 'Choisissez le justificatif de sortie.'})
@@ -988,8 +1482,15 @@ class MonStockView(APIView):
     """Stock physique détenu par une entité (consommables livrés + articles confiés)."""
 
     permission_classes = [IsAuthenticated]
+    export_format = None
 
     def get(self, request):
+        stock = self._stock(request)
+        if self.export_format:
+            return self._exporter(request, stock)
+        return Response(stock)
+
+    def _stock(self, request):
         user = request.user
         entites = Entite.objects.order_by('nom_entite')
         est_demandeur = _role(user) == 'demandeur' and not _est_admin(user)
@@ -1012,10 +1513,85 @@ class MonStockView(APIView):
 
         stock = services.stock_par_entite(entite_ids)
         stock['entites'] = [
-            {'id': e.id, 'nom_entite': e.nom_entite, 'sigle_entite': e.sigle_entite}
+            {
+                'id': e.id,
+                'nom_entite': e.nom_entite,
+                'sigle_entite': e.sigle_entite,
+                'type_entite': e.type_entite,
+                'type_entite_libelle': e.get_type_entite_display(),
+                'libelle_complet': str(e),
+            }
             for e in disponibles
         ]
-        return Response(stock)
+        return stock
+
+    def _exporter(self, request, stock):
+        colonnes = [
+            'Lieu', 'Service', 'Type d’entité', 'Type de ligne', 'Catégorie',
+            'Type d’article', 'Nature', 'Référence article', 'N° de série',
+            'Quantité', 'Expiration', 'Articles', 'Consommables', 'Total matériel',
+        ]
+        lignes = []
+        for entite in stock['synthese_entites']:
+            lignes.append([
+                entite['nom_entite'], entite['sigle_entite'],
+                entite['type_entite_libelle'], 'Synthèse', '', '', '', '', '',
+                '', '', entite['nb_articles'], entite['quantite_consommables'],
+                entite['total_materiel'],
+            ])
+        nature_labels = dict(TypeArticle.NATURE_CHOICES)
+        for item in stock.get('consommables_par_entite', []):
+            lignes.append([
+                item['entite_nom'], item['entite_sigle'], item['entite_type_libelle'],
+                'Consommable', item['categorie_nom'], item['type_article_nom'],
+                nature_labels.get(item['nature'], item['nature']), '', '',
+                item['quantite'], item['date_expiration'], '', '', '',
+            ])
+        for article in stock.get('articles', []):
+            lignes.append([
+                article['entite_nom'] or '', article['entite_sigle'] or '',
+                article['entite_type_libelle'] or '', 'Article individualisé',
+                article['categorie_nom'], article['type_article_nom'],
+                nature_labels.get(article['nature'], article['nature']),
+                article['ref_article'], article['num_serie'] or '',
+                1, article['date_expiration'], '', '', '',
+            ])
+
+        filtres = {}
+        entite_param = request.query_params.get('entite')
+        if entite_param and _role(request.user) != 'demandeur':
+            entite = next(
+                (e for e in stock['synthese_entites'] if str(e['entite_id']) == entite_param),
+                None,
+            )
+            if entite:
+                filtres['Entité'] = (
+                    f"{entite['nom_entite']} ({entite['sigle_entite']})"
+                )
+        if self.export_format == 'pdf':
+            contenu = etiquettes.generer_pdf_export_liste(
+                'Stock des entités', colonnes, lignes, filtres,
+            )
+            response = HttpResponse(contenu, content_type='application/pdf')
+            response['Content-Disposition'] = 'attachment; filename="stock-entites.pdf"'
+            return response
+        contenu = etiquettes.generer_excel_export_liste(
+            'Stock des entités', colonnes, lignes, filtres,
+        )
+        response = HttpResponse(
+            contenu,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = 'attachment; filename="stock-entites.xlsx"'
+        return response
+
+
+class MonStockPdfExportView(MonStockView):
+    export_format = 'pdf'
+
+
+class MonStockExcelExportView(MonStockView):
+    export_format = 'excel'
 
 
 class UtilisateurViewSet(

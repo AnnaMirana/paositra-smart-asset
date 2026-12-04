@@ -34,7 +34,9 @@ export const peutReceptionner = (u) => a(u, ROLES_RECEPTION);
 
 export const peutImporterEntree = (u) => a(u, ROLES_IMPORT_ENTREE);
 
-export const peutMaintenir = (u) => a(u, ROLES_MAINTENANCE);
+// Les décisions et clôtures de maintenance sont strictement réservées à ce rôle.
+export const peutMaintenir = (u) =>
+  Boolean(u && ROLES_MAINTENANCE.includes(u.role));
 
 export const peutEnvoyerReparation = (u) => a(u, ROLES_ENVOI_REPARATION);
 

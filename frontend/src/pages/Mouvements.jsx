@@ -94,11 +94,13 @@ export default function Mouvements() {
           <Field label="Type de mouvement">
             <select value={typeMouvement} onChange={(e) => setTypeMouvement(e.target.value)}>
               <option value="">Tous</option>
-              {Object.entries(TYPES_MOUVEMENT).map(([valeur, libelle]) => (
+              {Object.entries(TYPES_MOUVEMENT)
+                .filter(([valeur]) => !['retour', 'controle_retour', 'perte', 'correction'].includes(valeur))
+                .map(([valeur, libelle]) => (
                 <option key={valeur} value={valeur}>
                   {libelle}
                 </option>
-              ))}
+                ))}
             </select>
           </Field>
           <Field label="Entité concernée">
@@ -106,7 +108,7 @@ export default function Mouvements() {
               <option value="">Toutes</option>
               {(entites || []).map((e) => (
                 <option key={e.id} value={e.id}>
-                  {e.nom_entite}
+                  {e.nom_entite} ({e.sigle_entite}){e.type_entite_libelle ? ` — ${e.type_entite_libelle}` : ''}
                 </option>
               ))}
             </select>

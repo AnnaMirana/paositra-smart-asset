@@ -1,6 +1,12 @@
 from django.core.exceptions import ValidationError
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.db.models.functions import Lower, Trim
+
+
+def normaliser_texte(valeur):
+    """Supprime les espaces inutiles en début/fin et normalise les espaces internes."""
+    return ' '.join((valeur or '').strip().split())
 
 
 class Utilisateur(AbstractUser):
@@ -37,6 +43,25 @@ class Utilisateur(AbstractUser):
 class Categorie(models.Model):
     nom_categorie = models.CharField(max_length=100, unique=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                Lower(Trim('nom_categorie')),
+                name='unique_categorie_ci',
+            )
+        ]
+
+    def clean(self):
+        self.nom_categorie = normaliser_texte(self.nom_categorie)
+        if not self.nom_categorie:
+            raise ValidationError({'nom_categorie': "Le nom de la catégorie est obligatoire."})
+        if Categorie.objects.filter(nom_categorie__iexact=self.nom_categorie).exclude(pk=self.pk).exists():
+            raise ValidationError({'nom_categorie': "Cette catégorie existe déjà."})
+
+    def save(self, *args, **kwargs):
+        self.nom_categorie = normaliser_texte(self.nom_categorie)
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return self.nom_categorie
 
@@ -45,6 +70,25 @@ class Fournisseur(models.Model):
     nom_fournisseur = models.CharField(max_length=150)
     informations = models.TextField(blank=True, null=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                Lower(Trim('nom_fournisseur')),
+                name='unique_fournisseur_ci',
+            )
+        ]
+
+    def clean(self):
+        self.nom_fournisseur = normaliser_texte(self.nom_fournisseur)
+        if not self.nom_fournisseur:
+            raise ValidationError({'nom_fournisseur': "Le nom du fournisseur est obligatoire."})
+        if Fournisseur.objects.filter(nom_fournisseur__iexact=self.nom_fournisseur).exclude(pk=self.pk).exists():
+            raise ValidationError({'nom_fournisseur': "Ce fournisseur existe déjà."})
+
+    def save(self, *args, **kwargs):
+        self.nom_fournisseur = normaliser_texte(self.nom_fournisseur)
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return self.nom_fournisseur
 
@@ -52,9 +96,8 @@ class Fournisseur(models.Model):
 class Entite(models.Model):
     """
     Remplace DIRECTION (Mois 2). Référentiel général des structures de
-    Paositra : directions, agences, dépôts (dont le CAME). L'existence
-    d'une ENTITE ne décide pas qui peut demander/recevoir une sortie —
-    ce sera une règle applicative, pas une contrainte du MCD.
+    Paositra : nom_entite (lieu), sigle_entite (service, obligatoire),
+    type_entite (direction, agence, dépôt).
     """
     TYPE_ENTITE_CHOICES = [
         ('direction', 'Direction'),
@@ -63,8 +106,46 @@ class Entite(models.Model):
     ]
 
     nom_entite = models.CharField(max_length=150)
-    sigle_entite = models.CharField(max_length=30, blank=True, null=True)
+    sigle_entite = models.CharField(max_length=30)
     type_entite = models.CharField(max_length=20, choices=TYPE_ENTITE_CHOICES)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(sigle_entite=''),
+                name='entite_sigle_non_vide',
+            ),
+            models.UniqueConstraint(
+                Lower(Trim('nom_entite')),
+                Lower(Trim('sigle_entite')),
+                'type_entite',
+                name='unique_entite_lieu_sigle_type',
+            ),
+        ]
+
+    def clean(self):
+        self.nom_entite = normaliser_texte(self.nom_entite)
+        self.sigle_entite = normaliser_texte(self.sigle_entite)
+        erreurs = {}
+        if not self.nom_entite:
+            erreurs['nom_entite'] = "Le nom du lieu est obligatoire."
+        if not self.sigle_entite:
+            erreurs['sigle_entite'] = "Le sigle du service est obligatoire."
+        if erreurs:
+            raise ValidationError(erreurs)
+        if self.type_entite and Entite.objects.filter(
+            nom_entite__iexact=self.nom_entite,
+            sigle_entite__iexact=self.sigle_entite,
+            type_entite=self.type_entite,
+        ).exclude(pk=self.pk).exists():
+            raise ValidationError(
+                "Une entité avec ce lieu, ce sigle et ce type existe déjà."
+            )
+
+    def save(self, *args, **kwargs):
+        self.nom_entite = normaliser_texte(self.nom_entite)
+        self.sigle_entite = normaliser_texte(self.sigle_entite)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.nom_entite} ({self.sigle_entite})" if self.sigle_entite else self.nom_entite
@@ -98,8 +179,29 @@ class TypeArticle(models.Model):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=['nom_type_article', 'categorie'], name='unique_type_par_categorie')
+            models.UniqueConstraint(fields=['nom_type_article', 'categorie'], name='unique_type_par_categorie'),
+            models.UniqueConstraint(
+                Lower(Trim('nom_type_article')),
+                'categorie',
+                name='unique_type_par_categorie_ci',
+            ),
         ]
+
+    def clean(self):
+        self.nom_type_article = normaliser_texte(self.nom_type_article)
+        if not self.nom_type_article:
+            raise ValidationError({'nom_type_article': "Le nom du type d'article est obligatoire."})
+        if self.categorie_id and TypeArticle.objects.filter(
+            nom_type_article__iexact=self.nom_type_article,
+            categorie_id=self.categorie_id,
+        ).exclude(pk=self.pk).exists():
+            raise ValidationError({
+                'nom_type_article': "Ce type d'article existe déjà dans cette catégorie."
+            })
+
+    def save(self, *args, **kwargs):
+        self.nom_type_article = normaliser_texte(self.nom_type_article)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.nom_type_article
@@ -189,6 +291,38 @@ class Article(models.Model):
 
     type_article = models.ForeignKey(TypeArticle, on_delete=models.PROTECT, related_name='articles')
     ligne_entree = models.ForeignKey(LigneEntree, on_delete=models.PROTECT, related_name='articles')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                Lower(Trim('ref_article')),
+                name='unique_article_ref_ci',
+            ),
+            models.UniqueConstraint(
+                Lower(Trim('num_serie')),
+                condition=models.Q(num_serie__isnull=False) & ~models.Q(num_serie=''),
+                name='unique_article_num_serie_ci',
+            ),
+        ]
+
+    def clean(self):
+        self.ref_article = (self.ref_article or '').strip()
+        self.num_serie = (self.num_serie or '').strip() or None
+        self.qr_code = (self.qr_code or '').strip() or None
+        if self.type_article_id and not self.type_article.gestion_individuelle:
+            raise ValidationError("Seuls les types en gestion individuelle peuvent avoir des articles.")
+        if not self.ref_article:
+            raise ValidationError({'ref_article': "La référence unique de l'article est obligatoire."})
+        if Article.objects.filter(ref_article__iexact=self.ref_article).exclude(pk=self.pk).exists():
+            raise ValidationError({'ref_article': f"La référence '{self.ref_article}' existe déjà."})
+        if self.num_serie and Article.objects.filter(num_serie__iexact=self.num_serie).exclude(pk=self.pk).exists():
+            raise ValidationError({'num_serie': f"Le numéro de série '{self.num_serie}' existe déjà."})
+        if self.qr_code and Article.objects.filter(qr_code__iexact=self.qr_code).exclude(pk=self.pk).exists():
+            raise ValidationError({'qr_code': f"Le code QR '{self.qr_code}' existe déjà."})
+        if self.qr_code and self.qr_code != self.ref_article:
+            raise ValidationError({
+                'qr_code': "Le QR code doit être égal à la référence unique de l'article."
+            })
 
     @property
     def date_expiration_effective(self):
