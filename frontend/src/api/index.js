@@ -119,6 +119,15 @@ export const api = {
   diagnostiquerReparation: (id, donnees) =>
     requete('POST', `/reparations/${id}/diagnostiquer/`, donnees),
 
+  approuverHorsService: (id, motif) =>
+    requete('POST', `/reparations/${id}/approuver-hors-service/`, { motif }),
+
+  refuserHorsService: (id, destination, motif) =>
+    requete('POST', `/reparations/${id}/refuser-hors-service/`, { destination, motif }),
+
+  confirmerHorsService: (id) =>
+    requete('POST', `/reparations/${id}/confirmer-hors-service/`, {}),
+
   // --- Catalogue des pannes et solutions ---
   problemes: (params) =>
     requete('GET', `/problemes/${construireQuery(params)}`).then(asList),

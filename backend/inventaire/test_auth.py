@@ -15,10 +15,12 @@ Lancer avec :
 python manage.py test inventaire.test_auth
 """
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone as datetime_timezone
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
+from django.core.cache import cache
+from zoneinfo import ZoneInfo
 
 from rest_framework.test import APIClient
 
@@ -39,6 +41,7 @@ from .models import (
 class AuthReactTests(TestCase):
 
     def setUp(self):
+        cache.clear()
         self.user = Utilisateur.objects.create_user(
             username='agent.dsid',
             first_name='Agent',
@@ -51,6 +54,7 @@ class AuthReactTests(TestCase):
             username='administrateur',
             email='admin@test.mg',
             password='secret123',
+            role='admin',
         )
 
         self.admin.first_name = 'Administrateur'
@@ -140,6 +144,66 @@ class AuthReactTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn('erreur', response.data)
 
+    def test_limite_cinq_echecs_puis_blocage(self):
+        client = APIClient()
+        for _ in range(5):
+            response = client.post(
+                '/api/auth/login/',
+                {'nom': 'Agent DSID', 'password': 'faux'},
+                format='json',
+                REMOTE_ADDR='192.0.2.10',
+            )
+            self.assertEqual(response.status_code, 400)
+        response = client.post(
+            '/api/auth/login/',
+            {'nom': '  AGENT DSID  ', 'password': 'secret123'},
+            format='json',
+            REMOTE_ADDR='192.0.2.10',
+        )
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(
+            response.data['erreur'],
+            'Trop de tentatives de connexion. Réessayez dans quelques minutes.',
+        )
+
+    @override_settings(LOGIN_RATE_LIMIT_IP_ATTEMPTS=2)
+    def test_limite_tentatives_par_ip(self):
+        client = APIClient()
+        for nom in ('Inconnu Un', 'Inconnu Deux'):
+            response = client.post(
+                '/api/auth/login/',
+                {'nom': nom, 'password': 'faux'},
+                format='json',
+                REMOTE_ADDR='192.0.2.30',
+            )
+            self.assertEqual(response.status_code, 400)
+        response = client.post(
+            '/api/auth/login/',
+            {'nom': 'Inconnu Trois', 'password': 'faux'},
+            format='json',
+            REMOTE_ADDR='192.0.2.30',
+        )
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(
+            response.data['erreur'],
+            'Trop de tentatives de connexion. Réessayez dans quelques minutes.',
+        )
+
+    def test_message_identique_nom_inconnu_mauvais_mot_de_passe(self):
+        cache.clear()
+        inconnu = APIClient().post(
+            '/api/auth/login/',
+            {'nom': 'Inconnu Test', 'password': 'secret123'},
+            format='json',
+        )
+        cache.clear()
+        mauvais = APIClient().post(
+            '/api/auth/login/',
+            {'nom': 'Agent DSID', 'password': 'faux'},
+            format='json',
+        )
+        self.assertEqual(inconnu.data['erreur'], mauvais.data['erreur'])
+
     def test_login_nom_incorrect(self):
         response = APIClient().post(
             '/api/auth/login/',
@@ -186,6 +250,25 @@ class AuthReactTests(TestCase):
             client.get('/api/auth/me/').data,
             {'authentifie': False}
         )
+
+    def test_date_operation_apres_21h_utc_avec_fuseau_madagascar(self):
+        instant_utc = datetime(
+            2026, 12, 4, 21, 30, tzinfo=datetime_timezone.utc,
+        )
+        local = timezone.localtime(instant_utc, ZoneInfo('Indian/Antananarivo'))
+        self.assertEqual(local.date().isoformat(), '2026-12-05')
+        self.assertEqual(local.hour, 0)
+
+    def test_media_public_n_est_plus_servi(self):
+        response = APIClient().get('/media/documents/test.pdf')
+        self.assertEqual(response.status_code, 404)
+
+    def test_basic_auth_est_refuse(self):
+        response = APIClient().get(
+            '/api/types-article/',
+            HTTP_AUTHORIZATION='Basic YWdlbnQ6c2VjcmV0',
+        )
+        self.assertIn(response.status_code, (401, 403))
 
     def test_logout_sans_connexion_refuse(self):
         response = APIClient().post('/api/auth/logout/')
@@ -418,6 +501,7 @@ class ChampsAffichageTests(TestCase):
 class PremiereConnexionTests(TestCase):
 
     def setUp(self):
+        cache.clear()
         self.user = Utilisateur.objects.create_user(
             username='nouveau.compte',
             first_name='Nouveau',

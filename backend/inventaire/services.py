@@ -66,6 +66,14 @@ def _verifier_role_strict(utilisateur, roles_autorises, action):
     raise PermissionDenied(f"Votre rôle ne permet pas de {action}.")
 
 
+def _verifier_administrateur(utilisateur, action):
+    if not utilisateur.actif:
+        raise PermissionDenied("Compte désactivé.")
+    if utilisateur.role == 'admin':
+        return
+    raise PermissionDenied(f"Votre rôle ne permet pas de {action}.")
+
+
 def _verrouiller_type(type_article):
     """Relit le type en base avec un verrou : sérialise les opérations de stock concurrentes."""
     return TypeArticle.objects.select_for_update().get(pk=type_article.pk)
@@ -1064,6 +1072,10 @@ def envoyer_en_reparation(article, utilisateur, motif, prestataire='', nom_agent
         ).get(pk=article.pk)
         if not art.type_article.gestion_individuelle:
             raise ValidationError("Seuls les articles individualisés peuvent être envoyés en réparation.")
+        if utilisateur.role == 'agent_came' and art.statut != 'en_stock':
+            raise ValidationError(
+                "Un agent CAME ne peut envoyer en réparation qu'un article en stock CAME."
+            )
         for probleme in problemes:
             if probleme.type_article_id != art.type_article_id:
                 raise ValidationError(
@@ -1143,18 +1155,20 @@ def _historique_probleme(article, probleme, reparation=None):
 
 
 def _occurrences_probleme(article, probleme, reparation, fenetre_jours):
-    """Occurrences du même problème sur le même article depuis le dernier partage."""
+    """Occurrences du même problème sur le même article depuis le dernier refus admin."""
     maintenant = timezone.now()
     debut = maintenant - timedelta(days=fenetre_jours)
     historique = _historique_probleme(article, probleme, reparation)
-    dernier_partage = historique.filter(
-        decision_partagee=True, date_partage_decision__isnull=False,
-    ).order_by('-date_partage_decision').values_list(
-        'date_partage_decision', flat=True
+    dernier_refus = historique.filter(
+        decision_admin_statut='refusee',
+        date_decision_admin__isnull=False,
+    ).order_by('-date_decision_admin').values_list(
+        'date_decision_admin', flat=True
     ).first()
-    if dernier_partage and dernier_partage > debut:
-        debut = dernier_partage
-    return historique.filter(date_envoi__gte=debut).count(), dernier_partage
+    occurrences = historique.filter(date_envoi__gte=debut)
+    if dernier_refus:
+        occurrences = occurrences.filter(date_envoi__gt=dernier_refus)
+    return occurrences.count(), dernier_refus
 
 
 def _niveau_gravite(occurrences, seuil):
@@ -1192,23 +1206,26 @@ def analyser_reparation(reparation):
     explications = []
     for probleme in problemes:
         solutions = list(probleme.solutions.filter(actif=True))
-        occurrences, dernier_partage = _occurrences_probleme(
+        occurrences, dernier_refus = _occurrences_probleme(
             article, probleme, reparation, fenetre
         )
         niveau = _niveau_gravite(occurrences, seuil)
+        decision_probleme = _decision_pour_solutions(solutions)
+        if not type_article.gestion_individuelle and decision_probleme == 'hors_service':
+            decision_probleme = 'reparer'
         if occurrences:
             explication = (
                 f"{occurrences} occurrence(s) de « {probleme.libelle} » sur cet article "
                 f"sur les {fenetre} derniers jours (seuil : {seuil})."
             )
-            if dernier_partage:
-                explication += (
-                    f" Compteur reparti depuis le partage du "
-                    f"{timezone.localtime(dernier_partage):%d/%m/%Y}."
-                )
         else:
             explication = (
                 f"Aucune occurrence antérieure de « {probleme.libelle} » sur cet article."
+            )
+        if dernier_refus:
+            explication += (
+                f" Dernier refus administratif le "
+                f"{timezone.localtime(dernier_refus):%d/%m/%Y}."
             )
         explications.append(explication)
         analyses.append({
@@ -1227,13 +1244,19 @@ def analyser_reparation(reparation):
             'seuil': seuil,
             'fenetre_jours': fenetre,
             'niveau': niveau,
-            'decision_proposee': _decision_pour_solutions(solutions),
+            'decision_proposee': decision_probleme,
         })
 
     ordre = {'aucun': 0, 'info': 1, 'vigilance': 2, 'critique': 3}
     plus_grave = max(analyses, key=lambda a: ordre[a['niveau']], default=None)
     decision_proposee = plus_grave['decision_proposee'] if plus_grave else ''
-    if plus_grave and plus_grave['niveau'] == 'critique' and not decision_proposee:
+    if (
+        plus_grave
+        and plus_grave['niveau'] == 'critique'
+        and type_article.gestion_individuelle
+    ):
+        decision_proposee = 'hors_service'
+    elif plus_grave and plus_grave['niveau'] == 'critique' and not decision_proposee:
         decision_proposee = 'remplacer'
 
     return {
@@ -1276,6 +1299,7 @@ def diagnostiquer_reparation(
         # Pas de select_related ici : PostgreSQL interdit FOR UPDATE sur le côté
         # possiblement NULL d'une jointure externe (entite_origine facultative).
         rep = Reparation.objects.select_for_update().get(pk=reparation.pk)
+        _verifier_dossier_non_bloque_hors_service(rep)
         if rep.etat != 'en_cours':
             raise ValidationError("Le diagnostic n'est possible que sur un dossier en cours.")
 
@@ -1316,6 +1340,13 @@ def diagnostiquer_reparation(
         rep.diagnostic_agent = (diagnostic_agent or '').strip()
         rep.date_diagnostic = timezone.now()
         rep.diagnostic_par = utilisateur
+        if decision == 'hors_service':
+            analyse_moteur = analyser_reparation(rep)
+            if analyse_moteur['decision_proposee'] != 'hors_service':
+                raise ValidationError(
+                    "Une mise hors service ne peut être proposée que si le moteur décisionnel "
+                    "l'a effectivement recommandée."
+                )
         champs = [
             'probleme_constate', 'solution_proposee', 'diagnostic_confirme',
             'diagnostic_agent', 'date_diagnostic', 'diagnostic_par',
@@ -1340,6 +1371,131 @@ def diagnostiquer_reparation(
 
     if partage_maintenant:
         _notifier_decision_reparation(rep)
+    return rep
+
+
+def _valider_proposition_hors_service(reparation):
+    if not reparation.decision_partagee or reparation.decision != 'hors_service':
+        raise ValidationError(
+            "La mise hors service doit avoir été acceptée puis transmise par la maintenance."
+        )
+    analyse = analyser_reparation(reparation)
+    if analyse['decision_proposee'] != 'hors_service':
+        raise ValidationError(
+            "Cette décision n'est plus conforme à la proposition valide du moteur décisionnel."
+        )
+
+
+def _verifier_dossier_non_bloque_hors_service(reparation):
+    if (
+        reparation.decision == 'hors_service'
+        and reparation.decision_partagee
+        and reparation.decision_admin_statut != 'refusee'
+    ):
+        raise ValidationError(
+            "Cette réparation est bloquée en attente de la décision administrative "
+            "ou de la confirmation du CAME."
+        )
+
+
+def approuver_mise_hors_service(reparation, utilisateur, motif=''):
+    _verifier_administrateur(utilisateur, "approuver une mise hors service")
+    motif = (motif or '').strip()
+
+    with transaction.atomic():
+        rep = Reparation.objects.select_for_update().select_related(
+            'article__type_article',
+        ).get(pk=reparation.pk)
+        if rep.decision_admin_statut:
+            raise ValidationError("La décision administrative a déjà été enregistrée.")
+        _valider_proposition_hors_service(rep)
+
+        rep.decision_admin_statut = 'approuvee'
+        rep.decision_admin_motif = motif
+        rep.destination_refus = ''
+        rep.date_decision_admin = timezone.now()
+        rep.decision_admin_par = utilisateur
+        rep.save(update_fields=[
+            'decision_admin_statut', 'decision_admin_motif', 'destination_refus',
+            'date_decision_admin', 'decision_admin_par',
+        ])
+    return rep
+
+
+def refuser_mise_hors_service(reparation, utilisateur, destination, motif):
+    _verifier_administrateur(utilisateur, "refuser une mise hors service")
+    destination = (destination or '').strip()
+    motif = (motif or '').strip()
+    if destination not in ('came', 'entite'):
+        raise ValidationError("Choisissez le retour au CAME ou le retour à l'entité.")
+    if not motif:
+        raise ValidationError("Le motif du refus de la mise hors service est obligatoire.")
+
+    with transaction.atomic():
+        rep = Reparation.objects.select_for_update().select_related(
+            'article__type_article',
+        ).get(pk=reparation.pk)
+        if rep.decision_admin_statut:
+            raise ValidationError("La décision administrative a déjà été enregistrée.")
+        _valider_proposition_hors_service(rep)
+        if destination == 'entite' and not rep.entite_origine_id:
+            raise ValidationError("Cette réparation ne provient pas d'une entité.")
+
+        rep.decision_admin_statut = 'refusee'
+        rep.decision_admin_motif = motif
+        rep.destination_refus = destination
+        rep.date_decision_admin = timezone.now()
+        rep.decision_admin_par = utilisateur
+        rep.save(update_fields=[
+            'decision_admin_statut', 'decision_admin_motif', 'destination_refus',
+            'date_decision_admin', 'decision_admin_par',
+        ])
+    return rep
+
+
+def confirmer_mise_hors_service(reparation, utilisateur):
+    _verifier_role_strict(utilisateur, {'agent_came'}, "confirmer la mise hors service")
+
+    with transaction.atomic():
+        rep = Reparation.objects.select_for_update().select_related(
+            'article__type_article',
+        ).get(pk=reparation.pk)
+        if rep.decision_admin_statut != 'approuvee':
+            raise ValidationError(
+                "Cette mise hors service n'a pas été approuvée par l'administrateur."
+            )
+        if rep.date_confirmation_hors_service:
+            raise ValidationError("Cette mise hors service a déjà été confirmée.")
+
+        art = Article.objects.select_for_update().select_related(
+            'type_article',
+        ).get(pk=rep.article_id)
+        if art.statut != 'en_reparation':
+            raise ValidationError(
+                f"L'article n'est plus en réparation (statut : {art.get_statut_display()})."
+            )
+
+        art.statut = 'hors_service'
+        art.entite_actuelle = None
+        art.save(update_fields=['statut', 'entite_actuelle'])
+
+        rep.etat = 'mise_hors_service'
+        rep.date_confirmation_hors_service = timezone.now()
+        rep.confirmation_hors_service_par = utilisateur
+        rep.save(update_fields=[
+            'etat', 'date_confirmation_hors_service',
+            'confirmation_hors_service_par',
+        ])
+
+        Mouvement.objects.create(
+            type_mouvement='mise_hors_service',
+            article=art,
+            entite=rep.entite_origine,
+            utilisateur=utilisateur,
+            utilisateur_nom_saisi=_nom_agent(utilisateur),
+            utilisateur_role_saisi=utilisateur.get_role_display(),
+            operation_ref=rep.ref_reparation,
+        )
     return rep
 
 
@@ -1396,6 +1552,7 @@ def terminer_reparation(reparation, utilisateur, commentaire=''):
 
     with transaction.atomic():
         rep = Reparation.objects.select_for_update().select_related('article').get(pk=reparation.pk)
+        _verifier_dossier_non_bloque_hors_service(rep)
         if rep.etat != 'en_cours':
             raise ValidationError("Cette réparation n'est plus en cours.")
         rep.etat = 'terminee'
@@ -1416,6 +1573,11 @@ def remettre_en_stock(reparation, utilisateur, motif='', nom_agent=''):
 
     with transaction.atomic():
         rep = Reparation.objects.select_for_update().select_related('article__type_article').get(pk=reparation.pk)
+        _verifier_dossier_non_bloque_hors_service(rep)
+        if rep.decision_admin_statut == 'refusee' and rep.destination_refus != 'came':
+            raise ValidationError(
+                "La décision administrative impose le retour à l'entité."
+            )
         if rep.etat != 'terminee':
             raise ValidationError("La réparation doit d'abord être marquée comme effectuée.")
         art = Article.objects.select_for_update().get(pk=rep.article_id)
@@ -1505,6 +1667,11 @@ def restituer_a_entite(reparation, utilisateur, motif='', nom_agent=''):
         rep = Reparation.objects.select_for_update(of=('self',)).select_related(
             'article__type_article', 'entite_origine'
         ).get(pk=reparation.pk)
+        _verifier_dossier_non_bloque_hors_service(rep)
+        if rep.decision_admin_statut == 'refusee' and rep.destination_refus != 'entite':
+            raise ValidationError(
+                "La décision administrative impose le retour au CAME."
+            )
         if rep.etat != 'terminee':
             raise ValidationError("La réparation doit d'abord être marquée comme effectuée.")
         if not rep.entite_origine_id:

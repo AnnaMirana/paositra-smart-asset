@@ -7,7 +7,8 @@ import {
   TYPES_SOLUTION, fmtDateHeure,
 } from '../lib/format';
 import { useLoad } from '../lib/hooks';
-import { peutEnvoyerReparation, peutMaintenir } from '../lib/roles';
+import { peutEnvoyerReparation, peutMaintenir, peutDeciderHorsService } from '../lib/roles';
+import { articleEnReparation } from '../lib/maintenance';
 
 const TON_ETAT = { en_cours: 'jaune', terminee: 'bleu', remise_en_stock: 'vert', restituee_entite: 'vert' };
 
@@ -16,6 +17,9 @@ export default function Maintenance() {
   const peutAgir = peutMaintenir(user);
   const peutEnvoyer = peutEnvoyerReparation(user);
   const estDemandeur = Boolean(user && user.role === 'demandeur');
+  const peutDecider = peutDeciderHorsService(user);
+  const peutConfirmerHorsService = Boolean(user && user.role === 'agent_came');
+  const estCame = Boolean(user && user.role === 'agent_came');
 
   const [articleId, setArticleId] = useState('');
   const [problemesChoisis, setProblemesChoisis] = useState([]);
@@ -42,6 +46,10 @@ export default function Maintenance() {
   const [decisionRaisons, setDecisionRaisons] = useState('');
   const [decisionPartagee, setDecisionPartagee] = useState(false);
 
+  const [decisionHorsService, setDecisionHorsService] = useState(null);
+  const [destinationRefus, setDestinationRefus] = useState('came');
+  const [motifDecisionAdmin, setMotifDecisionAdmin] = useState('');
+
   // Justificatif de sortie du matériel (remise au CAME ou restitution à l'entité).
   const justificatifInputRef = useRef(null);
   const [reparationPourJustificatif, setReparationPourJustificatif] = useState(null);
@@ -50,13 +58,14 @@ export default function Maintenance() {
   const [retourEnCours, setRetourEnCours] = useState(null);
   const [motifRetour, setMotifRetour] = useState('');
 
-  const { data: articles, reload: reloadArticles } = useLoad(() => api.list('articles'), []);
+  const { data: articles, loading: articlesLoading, reload: reloadArticles } = useLoad(() => api.list('articles'), []);
   const { data: reparations, loading, error, reload } = useLoad(() => api.list('reparations'), []);
   const { data: catalogue, reload: reloadCatalogue } = useLoad(() => api.problemes(), []);
 
   const articlesDisponibles = (articles || []).filter(
     (a) => a.gestion_individuelle
       && (a.statut === 'en_stock' || a.statut === 'sorti')
+      && (!estCame || a.statut === 'en_stock')
       && (!estDemandeur || a.statut === 'sorti'),
   );
 
@@ -198,6 +207,64 @@ export default function Maintenance() {
       setDiagnostic(null);
       reload();
       reloadCatalogue();
+    } catch (err) {
+      setErreur(err.message);
+    } finally {
+      setEnCours(false);
+    }
+  }
+
+  async function approuverHorsService(reparation) {
+    setErreur('');
+    setMessage('');
+    setEnCours(true);
+    try {
+      await api.approuverHorsService(reparation.id, motifDecisionAdmin.trim());
+      setMessage(`Mise hors service approuvée pour ${reparation.article_ref}.`);
+      setDecisionHorsService(null);
+      setMotifDecisionAdmin('');
+      reload();
+    } catch (err) {
+      setErreur(err.message);
+    } finally {
+      setEnCours(false);
+    }
+  }
+
+  async function refuserHorsService(reparation) {
+    if (!motifDecisionAdmin.trim()) {
+      setErreur('Saisis le motif du refus de la mise hors service.');
+      return;
+    }
+    setErreur('');
+    setMessage('');
+    setEnCours(true);
+    try {
+      await api.refuserHorsService(
+        reparation.id,
+        destinationRefus,
+        motifDecisionAdmin.trim(),
+      );
+      setMessage(`Mise hors service refusée pour ${reparation.article_ref}.`);
+      setDecisionHorsService(null);
+      setMotifDecisionAdmin('');
+      reload();
+    } catch (err) {
+      setErreur(err.message);
+    } finally {
+      setEnCours(false);
+    }
+  }
+
+  async function confirmerHorsService(reparation) {
+    setErreur('');
+    setMessage('');
+    setEnCours(true);
+    try {
+      await api.confirmerHorsService(reparation.id);
+      setMessage(`Article ${reparation.article_ref} désactivé et retiré du stock disponible.`);
+      reload();
+      reloadArticles();
     } catch (err) {
       setErreur(err.message);
     } finally {
@@ -388,6 +455,9 @@ export default function Maintenance() {
               {dossiersRecus.map((r) => {
                 const analyse = r.analyse || {};
                 const niveau = NIVEAUX_GRAVITE[analyse.niveau] || NIVEAUX_GRAVITE.aucun;
+                const bloqueHorsService = r.decision === 'hors_service'
+                  && r.decision_partagee
+                  && r.decision_admin_statut !== 'refusee';
                 return (
                   <div key={r.id} className="sous-carte">
                     <div className="entete-carte">
@@ -438,22 +508,22 @@ export default function Maintenance() {
                       </p>
                     )}
 
-                    <div className="form-actions">
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() => ouvrirDiagnostic(r)}
-                      >
-                        Diagnostiquer
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => { setReparationATerminer(r); setCommentaire(''); }}
-                      >
-                        Réparation effectuée
-                      </button>
-                    </div>
+                    {bloqueHorsService ? (
+                      <p className="texte-carte">
+                        {r.decision_admin_statut === 'approuvee'
+                          ? 'Approuvée : en attente de la confirmation du CAME.'
+                          : 'En attente de la décision de l’administrateur.'}
+                      </p>
+                    ) : (
+                      <div className="form-actions">
+                        <button type="button" className="btn btn-sm btn-primary" onClick={() => ouvrirDiagnostic(r)}>
+                          Diagnostiquer
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => { setReparationATerminer(r); setCommentaire(''); }}>
+                          Réparation effectuée
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -733,8 +803,136 @@ export default function Maintenance() {
                         </>
                       )}
                     </td>
-                    {peutAgir && (
+                    {(peutAgir || peutDecider || peutConfirmerHorsService) && (
                       <td>
+                        {peutDecider
+                          && r.decision === 'hors_service'
+                          && r.decision_partagee
+                          && !r.decision_admin_statut && (
+                            <div>
+                              <strong>Décision proposée : Mise hors service</strong>
+                              {r.analyse?.explication && (
+                                <div><small>{r.analyse.explication}</small></div>
+                              )}
+                              {(r.analyse?.problemes || []).map((p) => (
+                                <div key={p.probleme}>
+                                  <small>
+                                    {p.libelle} — {p.occurrences} occurrence(s),
+                                    période {p.fenetre_jours} jour(s), seuil {p.seuil}
+                                  </small>
+                                </div>
+                              ))}
+                              {decisionHorsService?.id === r.id ? (
+                                <>
+                                  <Field label="Observation ou motif">
+                                    <input
+                                      value={motifDecisionAdmin}
+                                      onChange={(e) => setMotifDecisionAdmin(e.target.value)}
+                                      placeholder="Motif obligatoire en cas de refus"
+                                    />
+                                  </Field>
+                                  <Field label="Destination en cas de refus">
+                                    <select
+                                      value={destinationRefus}
+                                      onChange={(e) => setDestinationRefus(e.target.value)}
+                                    >
+                                      <option value="came">Retour au CAME</option>
+                                      {r.entite_origine && (
+                                        <option value="entite">Retour à l’entité</option>
+                                      )}
+                                    </select>
+                                  </Field>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={enCours}
+                                    onClick={() => approuverHorsService(r)}
+                                  >
+                                    Approuver
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={enCours}
+                                    style={{ marginLeft: '0.35rem' }}
+                                    onClick={() => refuserHorsService(r)}
+                                  >
+                                    Refuser
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => {
+                                    setDecisionHorsService(r);
+                                    setMotifDecisionAdmin('');
+                                    setDestinationRefus('came');
+                                  }}
+                                >
+                                  Décider
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        {peutConfirmerHorsService
+                          && r.decision_admin_statut === 'approuvee'
+                          && !r.date_confirmation_hors_service && (
+                            <div>
+                              <strong>Décision approuvée : Mise hors service</strong>
+                              {r.analyse?.explication && (
+                                <div><small>{r.analyse.explication}</small></div>
+                              )}
+                              {(r.analyse?.problemes || []).map((p) => (
+                                <div key={p.probleme}>
+                                  <small>
+                                    {p.libelle} — {p.occurrences} occurrence(s),
+                                    période {p.fenetre_jours} jour(s)
+                                  </small>
+                                </div>
+                              ))}
+                              {r.decision_raisons && (
+                                <div><small>Motif de maintenance : {r.decision_raisons}</small></div>
+                              )}
+                              {r.decision_admin_motif && (
+                                <div><small>Motif administratif : {r.decision_admin_motif}</small></div>
+                              )}
+                              {articlesLoading ? (
+                                <small>Vérification du statut de l’article…</small>
+                              ) : articleEnReparation(r, articles) ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={enCours}
+                                  onClick={() => confirmerHorsService(r)}
+                                >
+                                  Désactiver l’article
+                                </button>
+                              ) : (
+                                <p>
+                                  L'article n'est plus en réparation : cette décision ne peut plus être confirmée.
+                                  Contactez l'administrateur.
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        {peutAgir
+                          && r.decision === 'hors_service'
+                          && r.decision_partagee
+                          && r.decision_admin_statut !== 'refusee' && (
+                            <p>
+                              {r.decision_admin_statut === 'approuvee'
+                                ? 'Approuvée : en attente de la confirmation du CAME.'
+                                : 'En attente de la décision de l’administrateur.'}
+                            </p>
+                          )}
+                        {peutAgir
+                          && !(
+                            r.decision === 'hors_service'
+                            && r.decision_partagee
+                            && r.decision_admin_statut !== 'refusee'
+                          ) && (
+                          <>
                         {r.etat === 'en_cours' && (
                           <>
                             <button
@@ -788,6 +986,8 @@ export default function Maintenance() {
                           <span style={{ fontSize: '0.85rem', color: '#64748b' }}>
                             {`À ${r.entite_origine_nom || 'l’entité'}${r.restituee_par_nom ? ` par ${r.restituee_par_nom}` : ''}`}
                           </span>
+                        )}
+                          </>
                         )}
                       </td>
                     )}

@@ -38,6 +38,9 @@ export const peutImporterEntree = (u) => a(u, ROLES_IMPORT_ENTREE);
 export const peutMaintenir = (u) =>
   Boolean(u && ROLES_MAINTENANCE.includes(u.role));
 
+export const peutDeciderHorsService = (u) =>
+  Boolean(u && (u.is_superuser || u.role === 'admin'));
+
 export const peutEnvoyerReparation = (u) => a(u, ROLES_ENVOI_REPARATION);
 
 export const peutAutoriserRole = (u) =>

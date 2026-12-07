@@ -180,14 +180,26 @@ export default function Entrees() {
         origine,
         fournisseur: fournisseurId,
       });
-      await api.televerserDocumentEntree(entree.id, documentEntree);
-      for (const l of lignes) {
+      const echecs = [];
+      try {
+        await api.televerserDocumentEntree(entree.id, documentEntree);
+      } catch (err) {
+        echecs.push(`Justificatif d’entrée : ${err.message}`);
+      }
+      for (const [index, l] of lignes.entries()) {
         if (l.type_article && l.quantite) {
-          await api.ajouterLigneEntree(entree.id, {
-            type_article: l.type_article,
-            quantite: parseInt(l.quantite, 10),
-          });
+          try {
+            await api.ajouterLigneEntree(entree.id, {
+              type_article: l.type_article,
+              quantite: parseInt(l.quantite, 10),
+            });
+          } catch (err) {
+            echecs.push(`Ligne ${index + 1} : ${err.message}`);
+          }
         }
+      }
+      if (echecs.length) {
+        setErreur(`Entrée ${entree.ref_entree} créée, mais certains éléments ont échoué : ${echecs.join(' ; ')}`);
       }
       setNouveauMode(false);
       setRefEntree('');
@@ -425,6 +437,7 @@ export default function Entrees() {
           </button>
         )}
       </PageHeader>
+      {!nouveauMode && erreur && <Alert type="erreur">{erreur}</Alert>}
 
       {/* MODALE DE DÉTAIL DE L'ENTRÉE */}
       {entreeSelectionnee && (
@@ -470,7 +483,7 @@ export default function Entrees() {
             <div style={{ margin: '1rem 0' }}>
               {entreeSelectionnee.document_fichier_url ? (
                 <a href={entreeSelectionnee.document_fichier_url} target="_blank" rel="noreferrer">Consulter le document</a>
-              ) : (user?.role === 'agent_came' || user?.role === 'admin' || user?.is_superuser) ? (
+              ) : (['agent_dsid', 'agent_came', 'admin'].includes(user?.role) || user?.is_superuser) ? (
                 <>
                   <button type="button" className="btn" onClick={() => justificatifInputRef.current?.click()}>
                     Ajouter un justificatif
@@ -486,7 +499,8 @@ export default function Entrees() {
             </div>
 
             {enAttenteReception(entreeSelectionnee) && peutReceptionner(user)
-              && /\.csv(\?.*)?$/i.test(entreeSelectionnee.document_fichier_url || '') && (
+              && (entreeSelectionnee.document_est_csv
+                || /\.csv(\?.*)?$/i.test(entreeSelectionnee.document_fichier_url || '')) && (
                 <div style={{ marginBottom: '1rem' }}>
                   <button type="button" className="btn" onClick={prefillDepuisFichierImporte}>
                     Pré-remplir la réception depuis le fichier importé
@@ -670,7 +684,7 @@ export default function Entrees() {
                 </select>
               </Field>
             </div>
-            <Field label="Document justificatif de l’entrée (obligatoire — CAME)">
+            <Field label="Document justificatif de l’entrée (obligatoire)">
               <input type="file" accept=".pdf,.jpg,.jpeg,.png" required onChange={(e) => setDocumentEntree(e.target.files?.[0] || null)} />
             </Field>
             <h3>Contenu du lot</h3>

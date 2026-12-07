@@ -5,7 +5,7 @@ DONNÉES DE TEST — FICTIVES.
 Lancer avec : python manage.py test inventaire
 """
 from datetime import date, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 import re
@@ -14,6 +14,7 @@ import tempfile
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.core import mail
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -28,6 +29,7 @@ from .models import (
     Article, BonSortie, Categorie, Entite, Entree, Fournisseur, Intervient,
     LigneBSortie, LigneEntree, LigneSortie, Mouvement, ProblemeReparation,
     Reparation, SolutionReparation, Sortie, TypeArticle, Utilisateur,
+    HistoriqueJustificatif,
 )
 
 
@@ -759,6 +761,96 @@ class ApiTests(BaseTest):
             c.force_authenticate(user)
         return c
 
+    def test_validation_reelle_des_justificatifs(self):
+        from rest_framework import serializers
+
+        fichiers_valides = [
+            SimpleUploadedFile('document.pdf', b'%PDF-1.4 test'),
+            SimpleUploadedFile('photo.jpg', b'\xff\xd8\xff\xe0test'),
+            SimpleUploadedFile('image.png', b'\x89PNG\r\n\x1a\ntest'),
+        ]
+        from .serializers import verifier_document
+        for fichier in fichiers_valides:
+            verifier_document(fichier)
+
+        with self.assertRaises(serializers.ValidationError):
+            from .serializers import verifier_document
+            verifier_document(SimpleUploadedFile('faux.pdf', b'pas un pdf'))
+        with self.assertRaises(serializers.ValidationError):
+            from .serializers import verifier_document
+            verifier_document(SimpleUploadedFile('vide.pdf', b''))
+        from .serializers import verifier_document
+        verifier_document(
+            SimpleUploadedFile('import.csv', b'ref_entree,date_entree\nE1,2026-12-04'),
+            autoriser_csv=True,
+        )
+
+    def test_liens_justificatifs_serialises_sont_relatifs(self):
+        from .serializers import (
+            BonSortieSerializer, EntreeSerializer, ReparationSerializer,
+            SortieSerializer,
+        )
+
+        entree = self._entree()
+        entree.document_fichier = 'documents/entrees/test.pdf'
+        bon = self._bs([])
+        bon.document_fichier = 'documents/bons-sortie/test.pdf'
+        sortie = Sortie.objects.create(
+            date_sortie=date.today(),
+            quantite=0,
+            ref_sortie='SORTIE-URL-TEST',
+            bon_sortie=bon,
+        )
+        sortie.document_livraison = 'documents/livraisons/test.pdf'
+        _, articles = self._entrer(self.type_ordi, 1)
+        reparation = services.envoyer_en_reparation(
+            articles[0], self.came, 'Test justificatif',
+        )
+        reparation.document_fichier = 'documents/reparations/test.pdf'
+
+        champs_urls = [
+            (EntreeSerializer(entree).data['document_fichier_url'], '/api/entrees/'),
+            (BonSortieSerializer(bon).data['document_fichier_url'], '/api/bons-sortie/'),
+            (SortieSerializer(sortie).data['document_livraison_url'], '/api/sorties/'),
+            (ReparationSerializer(reparation).data['document_fichier_url'], '/api/reparations/'),
+        ]
+        for lien, prefixe in champs_urls:
+            self.assertTrue(lien.startswith(prefixe), lien)
+            self.assertNotIn('://', lien)
+            self.assertNotIn('testserver', lien)
+
+    def test_remplacement_justificatif_explicitement_trace(self):
+        entree = self._entree()
+        entree.document_fichier = SimpleUploadedFile(
+            'ancien.pdf', b'%PDF-1.4 ancien',
+        )
+        entree.save(update_fields=['document_fichier'])
+
+        r = self._client(self.dsid).post(
+            f'/api/entrees/{entree.id}/remplacer-document/',
+            {'document_fichier': SimpleUploadedFile(
+                'nouveau.pdf', b'%PDF-1.4 nouveau',
+            )},
+            format='multipart',
+        )
+        self.assertEqual(r.status_code, 403, r.content)
+
+        r = self._client(self.came).post(
+            f'/api/entrees/{entree.id}/remplacer-document/',
+            {'document_fichier': SimpleUploadedFile(
+                'nouveau.pdf', b'%PDF-1.4 nouveau',
+            )},
+            format='multipart',
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        entree.refresh_from_db()
+        self.assertTrue(entree.document_fichier.name.endswith('nouveau.pdf'))
+        historique = HistoriqueJustificatif.objects.filter(
+            object_id=entree.id,
+        )
+        self.assertEqual(historique.count(), 1)
+        self.assertEqual(historique.get().remplace_par, self.came)
+
     def test_api_protegee(self):
         self.assertEqual(self._client().get('/api/types-article/').status_code, 403)
 
@@ -1031,26 +1123,30 @@ class ApiTests(BaseTest):
         )
         classeur.close()
 
-    def test_televersement_justificatif_refuse_aux_roles_non_autorises(self):
-        entree = self._entree('ENT-JUSTIF-REFUS')
-        fichier_entree = SimpleUploadedFile(
-            'entree.pdf', b'contenu', content_type='application/pdf',
-        )
-        self.assertEqual(
-            self._client(self.dsid).post(
+    def test_televersement_justificatif_entree_autorise_dsid_came_admin(self):
+        for utilisateur, reference in (
+            (self.dsid, 'ENT-JUSTIF-DSID'),
+            (self.came, 'ENT-JUSTIF-CAME'),
+            (self.root, 'ENT-JUSTIF-ADMIN'),
+        ):
+            entree = self._entree(reference)
+            fichier_entree = SimpleUploadedFile(
+                f'{reference}.pdf', b'%PDF-1.4 contenu',
+                content_type='application/pdf',
+            )
+            response = self._client(utilisateur).post(
                 f'/api/entrees/{entree.id}/televerser-document/',
                 {'document_fichier': fichier_entree},
                 format='multipart',
-            ).status_code,
-            403,
-        )
+            )
+            self.assertEqual(response.status_code, 200, response.content)
 
         bon = self._bs([(self.type_encre, 1)])
         autre_demandeur = Utilisateur.objects.create_user(
             'dem-autre-justif', password='x', role='demandeur',
         )
         fichier_bon = SimpleUploadedFile(
-            'bon.pdf', b'contenu', content_type='application/pdf',
+            'bon.pdf', b'%PDF-1.4 contenu', content_type='application/pdf',
         )
         self.assertEqual(
             self._client(autre_demandeur).post(
@@ -1184,7 +1280,7 @@ class ApiTests(BaseTest):
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(r.data['quantite'], 5)
         sortie_id = r.data['id']
-        preuve = SimpleUploadedFile('preuve.pdf', b'preuve', content_type='application/pdf')
+        preuve = SimpleUploadedFile('preuve.pdf', b'%PDF-1.4 preuve', content_type='application/pdf')
         self.assertEqual(came.post(f'/api/sorties/{sortie_id}/televerser-preuve/', {'document_livraison': preuve}, format='multipart').status_code, 200)
         bon_physique = came.get(f'/api/sorties/{sortie_id}/bon-physique/')
         self.assertEqual(bon_physique.status_code, 200)
@@ -1230,7 +1326,7 @@ class ApiTests(BaseTest):
     def test_effectuer_bs_non_valide_refuse(self):
         self._entrer(self.type_encre, 5)
         bs = self._bs([(self.type_encre, 5)], soumettre=True)
-        r = self._client(self.came).post('/api/sorties/effectuer/', {'bon_sortie': bs.id, 'date_sortie': '2026-10-11', 'document_livraison': SimpleUploadedFile('preuve.pdf', b'preuve', content_type='application/pdf')}, format='multipart')
+        r = self._client(self.came).post('/api/sorties/effectuer/', {'bon_sortie': bs.id, 'date_sortie': '2026-10-11', 'document_livraison': SimpleUploadedFile('preuve.pdf', b'%PDF-1.4 preuve', content_type='application/pdf')}, format='multipart')
         self.assertEqual(r.status_code, 400)
 
     def test_pas_de_creation_directe_de_sortie_ni_mouvement_ni_article(self):
@@ -1251,12 +1347,25 @@ class ApiTests(BaseTest):
         self.assertEqual(r.status_code, 201, r.content)
         eid = r.data['id']
         self.assertEqual(r.data['statut'], 'en_attente_reception')
-        # Le DSID peut créer l'entrée, mais seul le CAME peut téléverser son justificatif.
-        fichier_dsid = SimpleUploadedFile('entree_dsid.pdf', b'preuve', content_type='application/pdf')
-        self.assertEqual(c.post(f'/api/entrees/{eid}/televerser-document/', {'document_fichier': fichier_dsid}, format='multipart').status_code, 403)
+        # Le DSID peut déposer le justificatif, mais ne peut pas le remplacer.
+        fichier_dsid = SimpleUploadedFile('entree_dsid.pdf', b'%PDF-1.4 preuve', content_type='application/pdf')
+        self.assertEqual(
+            c.post(
+                f'/api/entrees/{eid}/televerser-document/',
+                {'document_fichier': fichier_dsid}, format='multipart',
+            ).status_code,
+            200,
+        )
+        fichier_second_depot = SimpleUploadedFile(
+            'entree_remplacement.pdf', b'%PDF-1.4 autre preuve',
+            content_type='application/pdf',
+        )
+        second_depot = c.post(
+            f'/api/entrees/{eid}/televerser-document/',
+            {'document_fichier': fichier_second_depot}, format='multipart',
+        )
+        self.assertEqual(second_depot.status_code, 400, second_depot.content)
         c_came = self._client(self.came)
-        fichier_came = SimpleUploadedFile('entree_came.pdf', b'preuve', content_type='application/pdf')
-        self.assertEqual(c_came.post(f'/api/entrees/{eid}/televerser-document/', {'document_fichier': fichier_came}, format='multipart').status_code, 200)
 
         # Les lignes sont théoriques : aucun stock n'est crédité avant la confirmation CAME.
         r1 = c.post(f'/api/entrees/{eid}/ajouter_ligne/', {'type_article': self.type_ordi.id, 'quantite': 3}, format='json')
@@ -1454,6 +1563,12 @@ class Lot4Tests(BaseTest):
         c_came = self._client(self.came)
         c_maint = self._client(self.maintenance)
         r = c_came.post('/api/reparations/envoyer/', {'article': article.id, 'motif': 'Panne'}, format='json')
+        self.assertEqual(r.status_code, 400, r.content)
+        r = self._client(self.demandeur).post(
+            '/api/reparations/envoyer/',
+            {'article': article.id, 'motif': 'Panne'},
+            format='json',
+        )
         self.assertEqual(r.status_code, 201, r.content)
         rid = r.data['id']
 
@@ -1494,7 +1609,7 @@ class Lot4Tests(BaseTest):
         sortie = self._sortir(self._valide([(self.type_ordi, 1)]))
         article = sortie.articles.get()
 
-        reparation = services.envoyer_en_reparation(article, self.came, 'Panne')
+        reparation = services.envoyer_en_reparation(article, self.demandeur, 'Panne')
         services.terminer_reparation(reparation, self.maintenance)
         mail.outbox = []
         services.remettre_en_stock(reparation, self.maintenance, 'Retour au CAME après réparation.')
@@ -1573,7 +1688,7 @@ class Lot4Tests(BaseTest):
         self.type_ordi.refresh_from_db()
         self.assertEqual(self.type_ordi.quantite_stock, 1)
 
-        rep = services.envoyer_en_reparation(article, self.came, 'Écran cassé')
+        rep = services.envoyer_en_reparation(article, self.demandeur, 'Écran cassé')
         rep.refresh_from_db(); article.refresh_from_db(); self.type_ordi.refresh_from_db()
         self.assertEqual(rep.entite_origine, self.entite)
         self.assertEqual((article.statut, article.entite_actuelle_id), ('en_reparation', None))
@@ -1594,7 +1709,7 @@ class Lot4Tests(BaseTest):
         sortie = self._sortir(self._valide([(self.type_ordi, 1)]))
         article = sortie.articles.get()
 
-        rep = services.envoyer_en_reparation(article, self.came, 'Batterie HS')
+        rep = services.envoyer_en_reparation(article, self.demandeur, 'Batterie HS')
         rep = services.terminer_reparation(rep, self.maintenance, 'Batterie remplacée')
         rep = services.restituer_a_entite(rep, self.maintenance, 'Reprise directe par l’entité.')
         article.refresh_from_db(); self.type_ordi.refresh_from_db()
@@ -1625,6 +1740,10 @@ class Lot4Tests(BaseTest):
         c_came = self._client(self.came)
         c_maint = self._client(self.maintenance)
         r = c_came.post('/api/reparations/envoyer/', {
+            'article': article.id, 'motif': 'Écran cassé',
+        }, format='json')
+        self.assertEqual(r.status_code, 400, r.content)
+        r = self._client(self.demandeur).post('/api/reparations/envoyer/', {
             'article': article.id, 'motif': 'Écran cassé',
         }, format='json')
         self.assertEqual(r.status_code, 201, r.content)
@@ -1771,7 +1890,7 @@ class Lot4Tests(BaseTest):
         self._entrer(self.type_ordi, 3)
         sortie = self._sortir(self._valide([(self.type_ordi, 1)]))
         article = sortie.articles.get()
-        rep = services.envoyer_en_reparation(article, self.came, 'Écran cassé')
+        rep = services.envoyer_en_reparation(article, self.demandeur, 'Écran cassé')
         rep = services.terminer_reparation(rep, self.maintenance, 'Dalle remplacée')
         c_maint = self._client(self.maintenance)
 
@@ -1908,6 +2027,17 @@ class MaintenanceDiagnosticTests(BaseTest):
             c.force_authenticate(user)
         return c
 
+    def _ajouter_historique_probleme(self, article, nombre, probleme=None):
+        probleme = probleme or self.probleme
+        for index in range(nombre):
+            historique = Reparation.objects.create(
+                ref_reparation=f'REP-HIST-{article.id}-{index}',
+                article=article,
+                motif='Historique de récidive',
+                envoyee_par=self.came,
+            )
+            historique.problemes_signales.add(probleme)
+
     def test_administrateur_ne_peut_pas_decider_ou_cloturer_maintenance(self):
         admin = Utilisateur.objects.create_user(
             'admin-maintenance', password='x', role='admin',
@@ -1974,6 +2104,148 @@ class MaintenanceDiagnosticTests(BaseTest):
         self.assertEqual(analyse['niveau'], 'aucun')
         self.assertEqual(analyse['decision_proposee'], 'reparer')
         self.assertEqual(analyse['problemes'][0]['solutions'][0]['libelle'], 'Remplacer la batterie')
+
+    def test_recidive_critique_individualisee_propose_hors_service_au_seuil(self):
+        self.type_ordi.seuil_recidive = 3
+        self.type_ordi.save(update_fields=['seuil_recidive'])
+        _, articles = self._entrer(self.type_ordi, 2)
+
+        self._ajouter_historique_probleme(articles[0], 2)
+        sous_seuil = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        analyse_sous_seuil = services.analyser_reparation(sous_seuil)
+        self.assertEqual(analyse_sous_seuil['niveau'], 'vigilance')
+        self.assertEqual(analyse_sous_seuil['problemes'][0]['occurrences'], 2)
+        self.assertEqual(analyse_sous_seuil['decision_proposee'], 'reparer')
+
+        self._ajouter_historique_probleme(articles[1], 3)
+        au_seuil = services.envoyer_en_reparation(
+            articles[1], self.came, '', problemes=[self.probleme],
+        )
+        analyse_au_seuil = services.analyser_reparation(au_seuil)
+        self.assertEqual(analyse_au_seuil['niveau'], 'critique')
+        self.assertEqual(analyse_au_seuil['problemes'][0]['occurrences'], 3)
+        self.assertEqual(analyse_au_seuil['decision_proposee'], 'hors_service')
+
+    def test_recidive_ignore_les_dossiers_hors_fenetre(self):
+        from django.utils import timezone
+
+        self.type_ordi.fenetre_recidive_jours = 30
+        self.type_ordi.save(update_fields=['fenetre_recidive_jours'])
+        _, articles = self._entrer(self.type_ordi, 1)
+        self._ajouter_historique_probleme(articles[0], 1)
+        Reparation.objects.filter(article=articles[0]).update(
+            date_envoi=timezone.now() - timedelta(days=31),
+        )
+
+        courant = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        analyse = services.analyser_reparation(courant)
+        self.assertEqual(analyse['problemes'][0]['occurrences'], 0)
+        self.assertEqual(analyse['niveau'], 'aucun')
+
+    def test_refus_admin_reinitialise_le_compteur_de_recidive(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        article = articles[0]
+        self._ajouter_historique_probleme(article, 3)
+        courant = services.envoyer_en_reparation(
+            article, self.came, '', problemes=[self.probleme],
+        )
+        self.assertEqual(services.analyser_reparation(courant)['niveau'], 'critique')
+        services.diagnostiquer_reparation(
+            courant, self.maintenance, 'confirme',
+            probleme_constate=self.probleme, solution_proposee=self.solution,
+            decision='hors_service', decision_partagee=True,
+        )
+        admin = Utilisateur.objects.create_user(
+            'admin-recicive-refus', password='x', role='admin',
+        )
+        courant = services.refuser_mise_hors_service(
+            courant, admin, 'came', 'Refus administratif de test.',
+        )
+        services.terminer_reparation(courant, self.maintenance)
+        services.remettre_en_stock(
+            courant, self.maintenance, 'Retour après refus administratif.',
+        )
+
+        suivant = services.envoyer_en_reparation(
+            article, self.came, '', problemes=[self.probleme],
+        )
+        analyse = services.analyser_reparation(suivant)
+        self.assertEqual(analyse['problemes'][0]['occurrences'], 0)
+        self.assertIn('Dernier refus administratif le', analyse['explication'])
+
+    def test_compteurs_recidive_isoles_par_article_et_par_panne(self):
+        _, articles = self._entrer(self.type_ordi, 2)
+        self._ajouter_historique_probleme(articles[0], 3)
+        autre_article = services.envoyer_en_reparation(
+            articles[1], self.came, '', problemes=[self.probleme],
+        )
+        self.assertEqual(
+            services.analyser_reparation(autre_article)['problemes'][0]['occurrences'],
+            0,
+        )
+
+        autre_panne = ProblemeReparation.objects.create(
+            type_article=self.type_ordi, libelle='Ventilateur bloqué',
+        )
+        _, un_article = self._entrer(self.type_ordi, 1)
+        self._ajouter_historique_probleme(un_article[0], 3)
+        dossier_autre_panne = services.envoyer_en_reparation(
+            un_article[0], self.came, '', problemes=[autre_panne],
+        )
+        analyse_autre_panne = services.analyser_reparation(dossier_autre_panne)
+        self.assertEqual(analyse_autre_panne['problemes'][0]['occurrences'], 0)
+
+    def test_type_non_individualise_ne_propose_pas_hors_service(self):
+        ligne = LigneEntree.objects.create(
+            entree=self._entree(), type_article=self.type_encre, quantite=1,
+        )
+        article = Article.objects.create(
+            ref_article='CONSOMMABLE-RECIDIVE',
+            type_article=self.type_encre,
+            ligne_entree=ligne,
+        )
+        probleme = ProblemeReparation.objects.create(
+            type_article=self.type_encre, libelle='Défaut consommable',
+        )
+        solution = SolutionReparation.objects.create(
+            probleme=probleme, libelle='Mise hors service', type_action='mise_hors_service',
+        )
+        self._ajouter_historique_probleme(article, 3, probleme)
+        courant = Reparation.objects.create(
+            ref_reparation='REP-CONSOMMABLE-COURANT',
+            article=article,
+            motif='Défaut',
+            envoyee_par=self.came,
+        )
+        courant.problemes_signales.add(probleme)
+
+        analyse = services.analyser_reparation(courant)
+        self.assertEqual(analyse['niveau'], 'critique')
+        self.assertEqual(analyse['decision_proposee'], 'reparer')
+
+    def test_came_ne_peut_pas_envoyer_article_sorti_demandeur_et_admin_le_peuvent(self):
+        _, articles = self._entrer(self.type_ordi, 2)
+        sortie = self._sortir(self._valide([(self.type_ordi, 2)]))
+        articles_sortis = list(sortie.articles.order_by('id'))
+
+        with self.assertRaisesMessage(ValidationError, 'article en stock CAME'):
+            services.envoyer_en_reparation(
+                articles_sortis[0], self.came, 'Panne signalée',
+            )
+
+        reparation_demandeur = services.envoyer_en_reparation(
+            articles_sortis[0], self.demandeur, 'Panne signalée',
+        )
+        self.assertEqual(reparation_demandeur.entite_origine, self.entite)
+
+        reparation_admin = services.envoyer_en_reparation(
+            articles_sortis[1], self.root, 'Panne signalée',
+        )
+        self.assertEqual(reparation_admin.entite_origine, self.entite)
 
     def test_diagnostic_confirme_decision_et_notification(self):
         self.demandeur.email = 'dem@test.mg'
@@ -2060,11 +2332,11 @@ class MaintenanceDiagnosticTests(BaseTest):
         )
         self.assertEqual(rep2.probleme_constate.libelle, 'Carte mère hors service')
 
-    def test_recidive_cumulee_puis_remise_a_zero_au_partage(self):
+    def test_recidive_cumulee_malgre_les_decisions_transmises(self):
         self._entrer(self.type_ordi, 1)
         article = Article.objects.filter(type_article=self.type_ordi, statut='en_stock').first()
 
-        def cycle(decision_partagee=False):
+        def cycle():
             rep = services.envoyer_en_reparation(
                 article, self.came, '', problemes=[self.probleme],
             )
@@ -2072,7 +2344,7 @@ class MaintenanceDiagnosticTests(BaseTest):
             services.diagnostiquer_reparation(
                 rep, self.maintenance, 'confirme',
                 probleme_constate=self.probleme, solution_proposee=self.solution,
-                decision='reparer', decision_partagee=decision_partagee,
+                decision='reparer', decision_partagee=True,
             )
             services.terminer_reparation(rep, self.maintenance)
             services.remettre_en_stock(rep, self.maintenance, 'Retour au CAME.')
@@ -2081,9 +2353,69 @@ class MaintenanceDiagnosticTests(BaseTest):
         self.assertEqual(cycle()['niveau'], 'aucun')
         self.assertEqual(cycle()['niveau'], 'info')
         self.assertEqual(cycle()['niveau'], 'vigilance')
-        # Partage de la décision : le compteur de récidive repart de zéro.
-        self.assertEqual(cycle(decision_partagee=True)['niveau'], 'critique')
-        self.assertEqual(cycle()['niveau'], 'aucun')
+        quatrieme = cycle()
+        self.assertEqual(quatrieme['niveau'], 'critique')
+        self.assertEqual(quatrieme['decision_proposee'], 'hors_service')
+
+    def test_commande_liste_uniquement_les_hors_service_incoherents_sans_ecriture(self):
+        from django.utils import timezone
+
+        _, articles = self._entrer(self.type_ordi, 3)
+        incoherent = Reparation.objects.create(
+            ref_reparation='REP-INCOHERENT-READONLY',
+            article=articles[0],
+            motif='Panne',
+            envoyee_par=self.came,
+            decision='hors_service',
+            decision_partagee=True,
+            decision_admin_statut='approuvee',
+        )
+        articles[0].statut = 'en_stock'
+        articles[0].save(update_fields=['statut'])
+
+        coherent = Reparation.objects.create(
+            ref_reparation='REP-COHERENT-READONLY',
+            article=articles[1],
+            motif='Panne',
+            envoyee_par=self.came,
+            decision='hors_service',
+            decision_partagee=True,
+            decision_admin_statut='approuvee',
+        )
+        articles[1].statut = 'en_reparation'
+        articles[1].save(update_fields=['statut'])
+        confirme = Reparation.objects.create(
+            ref_reparation='REP-DEJA-CONFIRME-READONLY',
+            article=articles[2],
+            motif='Panne',
+            envoyee_par=self.came,
+            decision='hors_service',
+            decision_partagee=True,
+            decision_admin_statut='approuvee',
+            date_confirmation_hors_service=timezone.now(),
+        )
+        articles[2].statut = 'hors_service'
+        articles[2].save(update_fields=['statut'])
+        self.type_ordi.refresh_from_db()
+        stock_avant = self.type_ordi.quantite_stock
+        sortie = StringIO()
+
+        call_command('verifier_incoherences_hors_service', stdout=sortie)
+
+        rapport = sortie.getvalue()
+        self.assertIn(incoherent.ref_reparation, rapport)
+        self.assertIn(articles[0].ref_article, rapport)
+        self.assertIn('en_stock', rapport)
+        self.assertIn('approuvée', rapport)
+        self.assertNotIn(coherent.ref_reparation, rapport)
+        self.assertNotIn(confirme.ref_reparation, rapport)
+        incoherent.refresh_from_db()
+        coherent.refresh_from_db()
+        articles[0].refresh_from_db()
+        self.type_ordi.refresh_from_db()
+        self.assertEqual(incoherent.decision_admin_statut, 'approuvee')
+        self.assertEqual(articles[0].statut, 'en_stock')
+        self.assertEqual(self.type_ordi.quantite_stock, stock_avant)
 
     def test_api_analyse_diagnostic_et_visibilite_de_la_decision(self):
         self._entrer(self.type_ordi, 2)
@@ -2091,7 +2423,12 @@ class MaintenanceDiagnosticTests(BaseTest):
         article = sortie.articles.get()
 
         c_came = self._client(self.came)
+        c_dem = self._client(self.demandeur)
         r = c_came.post('/api/reparations/envoyer/', {
+            'article': article.id, 'problemes': [self.probleme.id],
+        }, format='json')
+        self.assertEqual(r.status_code, 400, r.content)
+        r = c_dem.post('/api/reparations/envoyer/', {
             'article': article.id, 'problemes': [self.probleme.id],
         }, format='json')
         self.assertEqual(r.status_code, 201, r.content)
@@ -2099,7 +2436,6 @@ class MaintenanceDiagnosticTests(BaseTest):
         self.assertEqual(r.data['problemes_signales'][0]['libelle'], self.probleme.libelle)
 
         c_maint = self._client(self.maintenance)
-        c_dem = self._client(self.demandeur)
         r = c_maint.get(f'/api/reparations/{rid}/analyse/')
         self.assertEqual(r.status_code, 200, r.content)
         self.assertTrue(r.data['connu'])
@@ -2142,6 +2478,329 @@ class MaintenanceDiagnosticTests(BaseTest):
         ligne = next(x for x in r.data if x['id'] == rid)
         self.assertEqual(ligne['decision_libelle'], 'Remplacer')
         self.assertEqual(ligne['decision_raisons'], 'Récidive')
+
+    def test_maintenance_ne_peut_pas_transmettre_mise_hors_service_non_proposee(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        rep = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        with self.assertRaises(ValidationError):
+            services.diagnostiquer_reparation(
+                rep, self.maintenance, 'confirme',
+                probleme_constate=self.probleme,
+                solution_proposee=self.solution,
+                decision='hors_service',
+                decision_partagee=True,
+            )
+
+    def test_workflow_admin_hors_service_approbation_confirmation_came(self):
+        _, articles = self._entrer(self.type_ordi, 1)
+        article = articles[0]
+        self._ajouter_historique_probleme(article, 3)
+        self.type_ordi.refresh_from_db()
+        stock_avant_envoi = self.type_ordi.quantite_stock
+        self.assertEqual(stock_avant_envoi, 1)
+        rep = services.envoyer_en_reparation(
+            article, self.came, '', problemes=[self.probleme],
+        )
+        self.assertEqual(
+            services.analyser_reparation(rep)['decision_proposee'],
+            'hors_service',
+        )
+        self.type_ordi.refresh_from_db()
+        stock_apres_envoi = self.type_ordi.quantite_stock
+        self.assertEqual(stock_apres_envoi, 0)
+        rep = services.diagnostiquer_reparation(
+            rep, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_raisons='Fréquence critique',
+            decision_partagee=True,
+        )
+
+        admin = Utilisateur.objects.create_user(
+            'admin-hs', password='x', role='admin',
+        )
+        c_admin = self._client(admin)
+        r = c_admin.post(
+            f'/api/reparations/{rep.id}/approuver-hors-service/',
+            {'motif': 'Approbation administrative'},
+            format='json',
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.data['decision_admin_statut'], 'approuvee')
+        self.type_ordi.refresh_from_db()
+        stock_apres_approbation = self.type_ordi.quantite_stock
+        self.assertEqual(stock_apres_approbation, stock_apres_envoi)
+
+        article.refresh_from_db()
+        self.assertEqual(article.statut, 'en_reparation')
+        r = c_admin.post(
+            f'/api/reparations/{rep.id}/confirmer-hors-service/',
+            {}, format='json',
+        )
+        self.assertEqual(r.status_code, 403, r.content)
+
+        r = self._client(self.came).post(
+            f'/api/reparations/{rep.id}/confirmer-hors-service/',
+            {}, format='json',
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        article.refresh_from_db()
+        rep.refresh_from_db()
+        self.assertEqual(article.statut, 'hors_service')
+        self.assertEqual(rep.etat, 'mise_hors_service')
+        self.type_ordi.refresh_from_db()
+        self.assertEqual(
+            self.type_ordi.quantite_stock,
+            stock_apres_approbation,
+        )
+        self.assertTrue(rep.date_confirmation_hors_service)
+        self.assertEqual(rep.confirmation_hors_service_par, self.came)
+        self.assertTrue(
+            Mouvement.objects.filter(
+                article=article,
+                type_mouvement='mise_hors_service',
+                utilisateur=self.came,
+                operation_ref=rep.ref_reparation,
+            ).exists()
+        )
+        self.assertTrue(Article.objects.filter(pk=article.pk).exists())
+
+        r = self._client(self.came).post(
+            f'/api/reparations/{rep.id}/confirmer-hors-service/',
+            {}, format='json',
+        )
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(
+            Mouvement.objects.filter(
+                article=article,
+                type_mouvement='mise_hors_service',
+            ).count(),
+            1,
+        )
+
+    def test_decision_hors_service_transmise_bloque_les_actions_de_maintenance(self):
+        self.solution.type_action = 'mise_hors_service'
+        self.solution.save(update_fields=['type_action'])
+        _, articles = self._entrer(self.type_ordi, 1)
+        rep = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        rep = services.diagnostiquer_reparation(
+            rep, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_partagee=True,
+        )
+
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.terminer_reparation(rep, self.maintenance)
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.remettre_en_stock(
+                rep, self.maintenance, 'Tentative avant décision admin.',
+            )
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.restituer_a_entite(
+                rep, self.maintenance, 'Tentative avant décision admin.',
+            )
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.diagnostiquer_reparation(
+                rep, self.maintenance, 'confirme',
+                probleme_constate=self.probleme,
+                solution_proposee=self.solution,
+                decision='reparer',
+                decision_partagee=False,
+            )
+
+        admin = Utilisateur.objects.create_user(
+            'admin-blocage-hs', password='x', role='admin',
+        )
+        rep = services.approuver_mise_hors_service(rep, admin)
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.terminer_reparation(rep, self.maintenance)
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.remettre_en_stock(
+                rep, self.maintenance, 'Tentative après approbation.',
+            )
+        with self.assertRaisesMessage(ValidationError, 'bloquée'):
+            services.restituer_a_entite(
+                rep, self.maintenance, 'Tentative après approbation.',
+            )
+
+    def test_refus_admin_vers_came_et_entite(self):
+        self.solution.type_action = 'mise_hors_service'
+        self.solution.save(update_fields=['type_action'])
+        admin = Utilisateur.objects.create_user(
+            'admin-refus-hs', password='x', role='admin',
+        )
+
+        _, articles = self._entrer(self.type_ordi, 1)
+        rep = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        rep = services.diagnostiquer_reparation(
+            rep, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_partagee=True,
+        )
+        r = self._client(admin).post(
+            f'/api/reparations/{rep.id}/refuser-hors-service/',
+            {'destination': 'came', 'motif': 'Réparation encore possible'},
+            format='json',
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.data['decision_admin_statut'], 'refusee')
+        self.assertEqual(r.data['destination_refus'], 'came')
+        self.type_ordi.refresh_from_db()
+        stock_apres_refus = self.type_ordi.quantite_stock
+        rep = services.terminer_reparation(
+            rep, self.maintenance, 'Réparation effectuée',
+        )
+        rep = services.remettre_en_stock(
+            rep, self.maintenance, 'Retour au CAME après refus.',
+        )
+        self.type_ordi.refresh_from_db()
+        self.assertEqual(stock_apres_refus, 0)
+        self.assertEqual(self.type_ordi.quantite_stock, 1)
+        article_came = rep.article
+        article_came.refresh_from_db()
+        self.assertEqual(article_came.statut, 'en_stock')
+        with self.assertRaises(ValidationError):
+            services.remettre_en_stock(
+                rep, self.maintenance, 'Deuxième réintégration.',
+            )
+        self.type_ordi.refresh_from_db()
+        self.assertEqual(self.type_ordi.quantite_stock, 1)
+
+        _, articles_entite = self._entrer(self.type_ordi, 1)
+        article_entite = articles_entite[0]
+        article_entite.statut = 'sorti'
+        article_entite.entite_actuelle = self.entite
+        article_entite.save(update_fields=['statut', 'entite_actuelle'])
+        rep_entite = services.envoyer_en_reparation(
+            article_entite, self.demandeur, '',
+            problemes=[self.probleme],
+        )
+        rep_entite = services.diagnostiquer_reparation(
+            rep_entite, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_partagee=True,
+        )
+        r = self._client(admin).post(
+            f'/api/reparations/{rep_entite.id}/refuser-hors-service/',
+            {'destination': 'entite', 'motif': 'Retour préférable à l’entité'},
+            format='json',
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.data['decision_admin_statut'], 'refusee')
+        self.assertEqual(r.data['destination_refus'], 'entite')
+        rep_entite = services.terminer_reparation(
+            rep_entite, self.maintenance, 'Réparation effectuée',
+        )
+        rep_entite = services.restituer_a_entite(
+            rep_entite,
+            self.maintenance,
+            'Retour à l’entité après refus.',
+        )
+        rep_entite.refresh_from_db()
+        article_entite.refresh_from_db()
+        self.assertEqual(rep_entite.etat, 'restituee_entite')
+        self.assertEqual(article_entite.statut, 'sorti')
+        self.assertEqual(article_entite.entite_actuelle, self.entite)
+
+    def test_seconde_decision_administrative_refusee(self):
+        self.solution.type_action = 'mise_hors_service'
+        self.solution.save(update_fields=['type_action'])
+        admin = Utilisateur.objects.create_user(
+            'admin-deuxieme-decision', password='x', role='admin',
+        )
+        _, articles = self._entrer(self.type_ordi, 1)
+        rep = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        rep = services.diagnostiquer_reparation(
+            rep, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_partagee=True,
+        )
+        r = self._client(admin).post(
+            f'/api/reparations/{rep.id}/approuver-hors-service/',
+            {'motif': 'Première décision'},
+            format='json',
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        r = self._client(admin).post(
+            f'/api/reparations/{rep.id}/refuser-hors-service/',
+            {'destination': 'came', 'motif': 'Deuxième décision'},
+            format='json',
+        )
+        self.assertEqual(r.status_code, 400, r.content)
+        rep.refresh_from_db()
+        self.assertEqual(rep.decision_admin_statut, 'approuvee')
+
+    def test_superutilisateur_autre_role_refuse(self):
+        superuser = Utilisateur.objects.create_superuser(
+            'super-came', 'super-came@test.mg', 'x',
+        )
+        superuser.role = 'agent_came'
+        superuser.save(update_fields=['role'])
+        self.solution.type_action = 'mise_hors_service'
+        self.solution.save(update_fields=['type_action'])
+        _, articles = self._entrer(self.type_ordi, 1)
+        rep = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        rep = services.diagnostiquer_reparation(
+            rep, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_partagee=True,
+        )
+        r = self._client(superuser).post(
+            f'/api/reparations/{rep.id}/approuver-hors-service/',
+            {'motif': 'Tentative non autorisée'},
+            format='json',
+        )
+        self.assertEqual(r.status_code, 403, r.content)
+
+    def test_visibilite_analyse_selon_role(self):
+        self.solution.type_action = 'mise_hors_service'
+        self.solution.save(update_fields=['type_action'])
+        _, articles = self._entrer(self.type_ordi, 1)
+        rep = services.envoyer_en_reparation(
+            articles[0], self.came, '', problemes=[self.probleme],
+        )
+        rep = services.diagnostiquer_reparation(
+            rep, self.maintenance, 'confirme',
+            probleme_constate=self.probleme,
+            solution_proposee=self.solution,
+            decision='hors_service',
+            decision_raisons='Récidive critique',
+            decision_partagee=True,
+        )
+        admin = Utilisateur.objects.create_user(
+            'admin-analyse', password='x', role='admin',
+        )
+        for utilisateur in (admin, self.came, self.maintenance):
+            r = self._client(utilisateur).get(f'/api/reparations/{rep.id}/')
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertIsNotNone(r.data['analyse'])
+            self.assertIn('explication', r.data['analyse'])
+            self.assertIn('problemes', r.data['analyse'])
+
+        r = self._client(self.demandeur).get(f'/api/reparations/{rep.id}/')
+        if r.status_code == 200:
+            self.assertIsNone(r.data['analyse'])
 
     def test_api_catalogue_ecriture_reservee(self):
         c_came = self._client(self.came)

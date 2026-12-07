@@ -352,7 +352,7 @@ export default function BonsSortie() {
                 <div key={s.id} style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
                   <span>{s.ref_sortie} — {s.quantite} unité(s) — {fmtDate(s.date_sortie)}</span>
                   <a href={`/api/sorties/${s.id}/bon-physique/`} target="_blank" rel="noreferrer">Imprimer le bon physique</a>
-                  {s.document_livraison ? (
+                  {s.document_livraison_present ? (
                     <a href={`/api/sorties/${s.id}/preuve/`} target="_blank" rel="noreferrer">Consulter le bon signé</a>
                   ) : (
                     <>
@@ -607,7 +607,7 @@ export default function BonsSortie() {
                 />
               </Field>
               {enregistrementPreuve && <p>Enregistrement du scan…</p>}
-              {sortieCreee.document_livraison && (
+              {sortieCreee.document_livraison_present && (
                 <a href={`/api/sorties/${sortieCreee.id}/preuve/`} target="_blank" rel="noreferrer">Consulter le bon signé</a>
               )}
             </div>

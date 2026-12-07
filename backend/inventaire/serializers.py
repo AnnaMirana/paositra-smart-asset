@@ -32,13 +32,18 @@ from .models import (
 # Validation des fichiers transmis
 # ---------------------------------------------------------------------------
 
-def verifier_document(fichier):
-    """Contrôle minimal du nom, du type déclaré et de la taille d'un document."""
+def verifier_document(fichier, autoriser_csv=False):
+    """Valide le format réel du fichier ainsi que sa taille."""
     if not fichier:
-        return
+        raise serializers.ValidationError("Le fichier justificatif est obligatoire.")
 
     extensions_autorisees = {'.pdf', '.png', '.jpg', '.jpeg'}
     extension = Path(fichier.name).suffix.lower()
+
+    if autoriser_csv and extension == '.csv':
+        if fichier.size <= 0:
+            raise serializers.ValidationError("Le fichier CSV est vide.")
+        return
 
     if extension not in extensions_autorisees:
         raise serializers.ValidationError(
@@ -46,9 +51,24 @@ def verifier_document(fichier):
         )
 
     taille_max = 10 * 1024 * 1024
+    if fichier.size <= 0:
+        raise serializers.ValidationError("Le fichier justificatif est vide.")
     if fichier.size > taille_max:
         raise serializers.ValidationError(
             "Le fichier dépasse la taille maximale autorisée de 10 Mo."
+        )
+
+    fichier.seek(0)
+    signature = fichier.read(12)
+    fichier.seek(0)
+    valide = (
+        extension == '.pdf' and signature.startswith(b'%PDF')
+        or extension == '.png' and signature.startswith(b'\x89PNG\r\n\x1a\n')
+        or extension in ('.jpg', '.jpeg') and signature.startswith(b'\xff\xd8\xff')
+    )
+    if not valide:
+        raise serializers.ValidationError(
+            "Le contenu du fichier ne correspond pas à son format annoncé."
         )
 
 
@@ -396,6 +416,10 @@ class EntreeSerializer(serializers.ModelSerializer):
     reception_confirmee_par_nom = serializers.SerializerMethodField()
     document_fichier_url = serializers.SerializerMethodField()
     reception_partielle = serializers.SerializerMethodField()
+    document_est_csv = serializers.SerializerMethodField()
+
+    def get_document_est_csv(self, obj):
+        return bool(obj.document_fichier and obj.document_fichier.name.lower().endswith('.csv'))
 
     def get_utilisateur_nom(self, obj):
         return obj.utilisateur.get_full_name().strip() or obj.utilisateur.username
@@ -411,9 +435,8 @@ class EntreeSerializer(serializers.ModelSerializer):
     def get_document_fichier_url(self, obj):
         if not obj.document_fichier:
             return None
-        request = self.context.get('request')
-        url = obj.document_fichier.url
-        return request.build_absolute_uri(url) if request else url
+        url = f'/api/entrees/{obj.pk}/document/'
+        return url
 
     def get_reception_partielle(self, obj):
         if obj.statut != 'receptionnee':
@@ -430,7 +453,7 @@ class EntreeSerializer(serializers.ModelSerializer):
             'reception_confirmee_par', 'reception_confirmee_par_nom',
             'reception_confirmee_le', 'reception_partielle',
             'fournisseur', 'fournisseur_nom', 'document',
-            'document_fichier', 'document_fichier_url', 'utilisateur', 'utilisateur_nom', 'lignes',
+            'document_fichier_url', 'document_est_csv', 'utilisateur', 'utilisateur_nom', 'lignes',
         ]
         read_only_fields = [
             'id', 'utilisateur', 'lignes', 'statut', 'reception_confirmee_par',
@@ -557,15 +580,14 @@ class BonSortieSerializer(serializers.ModelSerializer):
     def get_document_fichier_url(self, obj):
         if not obj.document_fichier:
             return None
-        request = self.context.get('request')
-        url = obj.document_fichier.url
-        return request.build_absolute_uri(url) if request else url
+        url = f'/api/bons-sortie/{obj.pk}/document/'
+        return url
 
     class Meta:
         model = BonSortie
         fields = [
             'id', 'reference_bs', 'date_bs', 'statut', 'statut_libelle',
-            'document', 'document_fichier', 'document_fichier_url',
+            'document', 'document_fichier_url',
             'entite', 'entite_nom', 'entite_sigle', 'entite_libelle',
             'utilisateur', 'utilisateur_nom', 'lignes',
             'autorite_choisie', 'autorite_choisie_libelle',
@@ -655,13 +677,20 @@ class SortieSerializer(serializers.ModelSerializer):
     lignes = serializers.SerializerMethodField()
     articles_refs = serializers.SerializerMethodField()
     document_livraison_present = serializers.SerializerMethodField()
+    document_livraison_url = serializers.SerializerMethodField()
+
+    def get_document_livraison_url(self, obj):
+        if not obj.document_livraison:
+            return None
+        url = f'/api/sorties/{obj.pk}/document/'
+        return url
 
     class Meta:
         model = Sortie
         fields = [
             'id', 'date_sortie', 'ref_sortie', 'quantite',
             'bon_sortie', 'bon_sortie_reference',
-            'document_livraison', 'document_livraison_present', 'lignes', 'articles', 'articles_refs',
+            'document_livraison_url', 'document_livraison_present', 'lignes', 'articles', 'articles_refs',
         ]
         read_only_fields = fields
 
@@ -837,6 +866,8 @@ class ReparationSerializer(serializers.ModelSerializer):
         source='get_decision_display', read_only=True
     )
     decision_partagee_par_nom = serializers.SerializerMethodField()
+    decision_admin_par_nom = serializers.SerializerMethodField()
+    confirmation_hors_service_par_nom = serializers.SerializerMethodField()
     analyse = serializers.SerializerMethodField()
 
     def _nom(self, utilisateur):
@@ -847,9 +878,8 @@ class ReparationSerializer(serializers.ModelSerializer):
     def get_document_fichier_url(self, obj):
         if not obj.document_fichier:
             return None
-        request = self.context.get('request')
-        url = obj.document_fichier.url
-        return request.build_absolute_uri(url) if request else url
+        url = f'/api/reparations/{obj.pk}/document/'
+        return url
 
     def get_document_present(self, obj):
         return bool(obj.document_fichier)
@@ -872,6 +902,12 @@ class ReparationSerializer(serializers.ModelSerializer):
     def get_decision_partagee_par_nom(self, obj):
         return self._nom(obj.decision_partagee_par)
 
+    def get_decision_admin_par_nom(self, obj):
+        return self._nom(obj.decision_admin_par)
+
+    def get_confirmation_hors_service_par_nom(self, obj):
+        return self._nom(obj.confirmation_hors_service_par)
+
     def get_entite_origine_libelle(self, obj):
         return str(obj.entite_origine) if obj.entite_origine else None
 
@@ -883,13 +919,13 @@ class ReparationSerializer(serializers.ModelSerializer):
         return getattr(utilisateur, 'role', '') == 'agent_maintenance'
 
     def get_analyse(self, obj):
-        if obj.etat != 'en_cours':
-            return None
         request = self.context.get('request')
         utilisateur = getattr(request, 'user', None)
         if not utilisateur or not utilisateur.is_authenticated:
             return None
-        if getattr(utilisateur, 'role', '') != 'agent_maintenance':
+        if getattr(utilisateur, 'role', '') not in (
+            'agent_maintenance', 'admin', 'agent_came',
+        ):
             return None
         from . import services
         return services.analyser_reparation(obj)
@@ -919,12 +955,16 @@ class ReparationSerializer(serializers.ModelSerializer):
             'date_diagnostic', 'diagnostic_par',
             'decision', 'decision_libelle', 'decision_raisons', 'decision_partagee',
             'date_partage_decision', 'decision_partagee_par', 'decision_partagee_par_nom',
+            'decision_admin_statut', 'decision_admin_motif', 'destination_refus',
+            'date_decision_admin', 'decision_admin_par', 'decision_admin_par_nom',
+            'date_confirmation_hors_service', 'confirmation_hors_service_par',
+            'confirmation_hors_service_par_nom',
             'analyse',
             'date_envoi', 'envoyee_par', 'envoyee_par_nom',
             'date_retour', 'terminee_par', 'terminee_par_nom',
             'date_remise_en_stock', 'remise_par', 'remise_par_nom',
             'date_restitution', 'restituee_par', 'restituee_par_nom',
-            'document_fichier', 'document_fichier_url', 'document_present',
+            'document_fichier_url', 'document_present',
             'document_televerse_par', 'document_televerse_par_nom', 'document_televerse_le',
         ]
         read_only_fields = fields
@@ -966,6 +1006,17 @@ class TerminerReparationInputSerializer(serializers.Serializer):
 
 
 class RetourReparationInputSerializer(serializers.Serializer):
+    motif = serializers.CharField()
+
+
+class DecisionAdministrativeHorsServiceSerializer(serializers.Serializer):
+    motif = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class RefusHorsServiceSerializer(serializers.Serializer):
+    destination = serializers.ChoiceField(
+        choices=['came', 'entite'],
+    )
     motif = serializers.CharField()
 
 

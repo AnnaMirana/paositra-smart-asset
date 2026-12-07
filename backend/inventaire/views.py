@@ -1,6 +1,9 @@
 import functools
 import secrets
 import string
+import os
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from datetime import timedelta
 from django.utils import timezone
 
@@ -30,10 +33,12 @@ from .emails import envoyer_email
 from .models import (
     Article, BonSortie, Categorie, Entite, Entree, Fournisseur, Intervient,
     LigneBSortie, Mouvement, ProblemeReparation, Reparation, SolutionReparation,
+    HistoriqueJustificatif,
     Sortie, TypeArticle, Utilisateur,
 )
 from .serializers import (
     ArticleSerializer, BonSortieSerializer, CategorieSerializer, DecisionLigneSerializer,
+    DecisionAdministrativeHorsServiceSerializer, RefusHorsServiceSerializer,
     DiagnosticReparationInputSerializer,
     EntiteSerializer, EntreeSerializer, EnvoyerReparationInputSerializer,
     FournisseurSerializer, ImportEntreeCSVInputSerializer, IntervientSerializer,
@@ -98,6 +103,37 @@ def _reponse_fichier(fichier):
     nom = fichier.name.rsplit('/', 1)[-1]
     content_type = mimetypes.guess_type(nom)[0] or 'application/octet-stream'
     return FileResponse(fichier, as_attachment=False, filename=nom, content_type=content_type)
+
+
+def _remplacer_justificatif(instance, champ, fichier, utilisateur, autoriser_csv=False):
+    from .serializers import verifier_document
+    verifier_document(fichier, autoriser_csv=autoriser_csv)
+    ancien = getattr(instance, champ)
+    if not ancien:
+        raise DRFValidationError({champ: 'Aucun justificatif existant à remplacer.'})
+
+    ancien.open('rb')
+    contenu_ancien = ancien.read()
+    ancien.close()
+    nom_ancien = os.path.basename(ancien.name)
+    ancien_archive = default_storage.save(
+        f'historique/justificatifs/anciens/{timezone.now():%Y/%m}/{secrets.token_hex(8)}-{nom_ancien}',
+        ContentFile(contenu_ancien),
+    )
+
+    nouveau_archive = default_storage.save(
+        f'historique/justificatifs/nouveaux/{timezone.now():%Y/%m}/{secrets.token_hex(8)}-{os.path.basename(fichier.name)}',
+        fichier,
+    )
+    HistoriqueJustificatif.objects.create(
+        cible=instance,
+        ancien_fichier=ancien_archive,
+        nouveau_fichier=nouveau_archive,
+        remplace_par=utilisateur,
+    )
+    setattr(instance, champ, fichier)
+    instance.save(update_fields=[champ])
+    return instance
 
 
 def _exiger_roles(request, *roles):
@@ -595,7 +631,7 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
 
     @action(detail=True, methods=['post'], url_path='televerser-document', parser_classes=[MultiPartParser, FormParser])
     def televerser_document(self, request, pk=None):
-        _exiger_roles(request, 'agent_came')
+        _exiger_roles(request, 'agent_dsid', 'agent_came')
         entree = self.get_object()
         if entree.document_fichier:
             raise DRFValidationError({
@@ -604,9 +640,21 @@ class EntreeViewSet(ExporterMixin, mixins.CreateModelMixin, mixins.RetrieveModel
         fichier = request.FILES.get('document_fichier')
         if not fichier:
             raise DRFValidationError({'document_fichier': 'Choisissez le document de l’entrée.'})
-        verifier_document(fichier)
+        verifier_document(fichier, autoriser_csv=True)
         entree.document_fichier = fichier
         entree.save(update_fields=['document_fichier'])
+        return Response(EntreeSerializer(entree, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='remplacer-document', parser_classes=[MultiPartParser, FormParser])
+    def remplacer_document(self, request, pk=None):
+        _exiger_roles(request, 'agent_came')
+        entree = self.get_object()
+        fichier = request.FILES.get('document_fichier')
+        if not fichier:
+            raise DRFValidationError({'document_fichier': 'Choisissez le nouveau justificatif.'})
+        entree = _remplacer_justificatif(
+            entree, 'document_fichier', fichier, request.user, autoriser_csv=True,
+        )
         return Response(EntreeSerializer(entree, context={'request': request}).data)
 
     @action(detail=True, methods=['get'], url_path='imprimer-pdf')
@@ -864,6 +912,20 @@ class BonSortieViewSet(ExporterMixin, SuppressionProtegeeMixin, viewsets.ModelVi
         verifier_document(fichier)
         bs.document_fichier = fichier
         bs.save(update_fields=['document_fichier'])
+        return Response(BonSortieSerializer(bs, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='remplacer-document', parser_classes=[MultiPartParser, FormParser])
+    def remplacer_document(self, request, pk=None):
+        bs = self.get_object()
+        if not _est_admin(request.user) and (
+            bs.utilisateur_id != request.user.id
+            or _role(request.user) not in ('demandeur', 'agent_direction')
+        ):
+            raise PermissionDenied('Seul le demandeur créateur ou un administrateur peut remplacer le justificatif.')
+        fichier = request.FILES.get('document_fichier')
+        if not fichier:
+            raise DRFValidationError({'document_fichier': 'Choisissez le nouveau justificatif.'})
+        bs = _remplacer_justificatif(bs, 'document_fichier', fichier, request.user)
         return Response(BonSortieSerializer(bs, context={'request': request}).data)
 
     @action(detail=True, methods=['get'], url_path='imprimer-pdf')
@@ -1193,6 +1255,11 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
         sortie = self.get_object()
         return _reponse_fichier(sortie.document_livraison)
 
+    @action(detail=True, methods=['get'], url_path='document')
+    def document(self, request, pk=None):
+        sortie = self.get_object()
+        return _reponse_fichier(sortie.document_livraison)
+
     @action(detail=True, methods=['post'], url_path='televerser-preuve', parser_classes=[MultiPartParser, FormParser])
     def televerser_preuve(self, request, pk=None):
         _exiger_roles(request, 'agent_came')
@@ -1207,6 +1274,18 @@ class SortieViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
         verifier_document(fichier)
         sortie.document_livraison = fichier
         sortie.save(update_fields=['document_livraison'])
+        return Response(SortieSerializer(sortie, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='remplacer-preuve', parser_classes=[MultiPartParser, FormParser])
+    def remplacer_preuve(self, request, pk=None):
+        _exiger_roles(request, 'agent_came')
+        sortie = self.get_object()
+        fichier = request.FILES.get('document_livraison')
+        if not fichier:
+            raise DRFValidationError({'document_livraison': 'Choisissez la nouvelle preuve.'})
+        sortie = _remplacer_justificatif(
+            sortie, 'document_livraison', fichier, request.user,
+        )
         return Response(SortieSerializer(sortie, context={'request': request}).data)
 
 
@@ -1412,6 +1491,45 @@ class ReparationViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
             ReparationSerializer(reparation, context=self.get_serializer_context()).data
         )
 
+    @action(detail=True, methods=['post'], url_path='approuver-hors-service',
+            serializer_class=DecisionAdministrativeHorsServiceSerializer)
+    @gerer_erreurs_metier
+    def approuver_hors_service(self, request, pk=None):
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        reparation = services.approuver_mise_hors_service(
+            self.get_object(), request.user,
+            motif=donnees.validated_data.get('motif') or '',
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data
+        )
+
+    @action(detail=True, methods=['post'], url_path='refuser-hors-service',
+            serializer_class=RefusHorsServiceSerializer)
+    @gerer_erreurs_metier
+    def refuser_hors_service(self, request, pk=None):
+        donnees = self.get_serializer(data=request.data)
+        donnees.is_valid(raise_exception=True)
+        reparation = services.refuser_mise_hors_service(
+            self.get_object(), request.user,
+            destination=donnees.validated_data['destination'],
+            motif=donnees.validated_data['motif'],
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data
+        )
+
+    @action(detail=True, methods=['post'], url_path='confirmer-hors-service')
+    @gerer_erreurs_metier
+    def confirmer_hors_service(self, request, pk=None):
+        reparation = services.confirmer_mise_hors_service(
+            self.get_object(), request.user,
+        )
+        return Response(
+            ReparationSerializer(reparation, context=self.get_serializer_context()).data
+        )
+
     @action(detail=True, methods=['post'], serializer_class=TerminerReparationInputSerializer)
     @gerer_erreurs_metier
     def terminer(self, request, pk=None):
@@ -1475,6 +1593,21 @@ class ReparationViewSet(ExporterMixin, viewsets.ReadOnlyModelViewSet):
         reparation.save(update_fields=[
             'document_fichier', 'document_televerse_par', 'document_televerse_le',
         ])
+        return Response(ReparationSerializer(reparation, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='remplacer-document', parser_classes=[MultiPartParser, FormParser])
+    def remplacer_document(self, request, pk=None):
+        _exiger_roles_strict(request, 'agent_maintenance')
+        reparation = self.get_object()
+        fichier = request.FILES.get('document_fichier')
+        if not fichier:
+            raise DRFValidationError({'document_fichier': 'Choisissez le nouveau justificatif.'})
+        reparation = _remplacer_justificatif(
+            reparation, 'document_fichier', fichier, request.user,
+        )
+        reparation.document_televerse_par = request.user
+        reparation.document_televerse_le = timezone.now()
+        reparation.save(update_fields=['document_televerse_par', 'document_televerse_le'])
         return Response(ReparationSerializer(reparation, context={'request': request}).data)
 
 

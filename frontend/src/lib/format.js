@@ -57,6 +57,7 @@ export const ETATS_REPARATION = {
     terminee: 'Réparation effectuée',
     remise_en_stock: 'Remise en stock',
     restituee_entite: 'Restituée à l’entité',
+    mise_hors_service: 'Mis hors service',
 };
 
 export const DECISIONS_REPARATION = {

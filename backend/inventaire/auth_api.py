@@ -1,5 +1,8 @@
 
 import logging
+import hashlib
+from django.conf import settings
+from django.core.cache import cache
 
 from django.contrib.auth import authenticate
 from django.contrib.auth import get_user_model
@@ -21,6 +24,58 @@ from rest_framework.response import Response
 logger = logging.getLogger(__name__)
 
 Utilisateur = get_user_model()
+
+
+def _nom_limitation(nom):
+    return (nom or '').strip().casefold()
+
+
+def _cle_nom(nom_normalise):
+    return hashlib.sha256(nom_normalise.encode('utf-8')).hexdigest()
+
+
+def _limiter_tentatives(request, nom):
+    ip = request.META.get('REMOTE_ADDR') or 'inconnue'
+    nom_normalise = _nom_limitation(nom)
+    prefixe = 'paositra-login'
+    fenetre = int(getattr(settings, 'LOGIN_RATE_LIMIT_WINDOW_SECONDS', 900))
+    maximum_ip = int(getattr(settings, 'LOGIN_RATE_LIMIT_IP_ATTEMPTS', 30))
+    maximum_nom = int(getattr(settings, 'LOGIN_RATE_LIMIT_ATTEMPTS', 5))
+    cle_ip = f'{prefixe}:ip:{ip}'
+    cle_nom = f'{prefixe}:nom:{_cle_nom(nom_normalise)}'
+    essais_ip = cache.get(cle_ip) or 0
+    essais_nom = cache.get(cle_nom) or 0
+
+    if int(essais_ip) >= maximum_ip or int(essais_nom) >= maximum_nom:
+        return True
+    return False
+
+
+def _enregistrer_echec(request, nom):
+    ip = request.META.get('REMOTE_ADDR') or 'inconnue'
+    nom_normalise = _nom_limitation(nom)
+    prefixe = 'paositra-login'
+    fenetre = int(getattr(settings, 'LOGIN_RATE_LIMIT_WINDOW_SECONDS', 900))
+    cle_ip = f'{prefixe}:ip:{ip}'
+    cle_nom = f'{prefixe}:nom:{_cle_nom(nom_normalise)}'
+
+    def _compter(cle):
+        tentative = cache.get(cle)
+        if tentative is None:
+            cache.set(cle, 1, fenetre)
+            return 1
+        cache.set(cle, int(tentative) + 1, fenetre)
+        return int(tentative) + 1
+
+    _compter(cle_ip)
+    _compter(cle_nom)
+
+
+def _effacer_tentatives(request, nom):
+    ip = request.META.get('REMOTE_ADDR') or 'inconnue'
+    nom_normalise = _nom_limitation(nom)
+    cache.delete(f'paositra-login:ip:{ip}')
+    cache.delete(f'paositra-login:nom:{_cle_nom(nom_normalise)}')
 
 
 def _role_libelle(user):
@@ -99,6 +154,11 @@ def login_view(request):
     """
     nom_complet = str(request.data.get('nom') or '').strip()
     password = str(request.data.get('password') or '')
+    if _limiter_tentatives(request, nom_complet):
+        return Response(
+            {'erreur': 'Trop de tentatives de connexion. Réessayez dans quelques minutes.'},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
 
     if not nom_complet or not password:
         return Response(
@@ -137,6 +197,7 @@ def login_view(request):
             break
 
     if user is None:
+        _enregistrer_echec(request, nom_complet)
         return Response(
             {'erreur': 'Nom ou mot de passe incorrect, ou compte désactivé.'},
             status=status.HTTP_400_BAD_REQUEST,
@@ -147,6 +208,7 @@ def login_view(request):
         and user.mot_de_passe_temporaire_expire_le
         and timezone.now() > user.mot_de_passe_temporaire_expire_le
     ):
+        _enregistrer_echec(request, nom_complet)
         return Response(
             {
                 'erreur': (
@@ -157,6 +219,7 @@ def login_view(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    _effacer_tentatives(request, nom_complet)
     django_login(request, user)
 
     return Response(_profil(user))

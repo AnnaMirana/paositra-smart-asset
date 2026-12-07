@@ -2,6 +2,8 @@ from django.core.exceptions import ValidationError
 from django.contrib.auth.models import AbstractUser
 from django.db import models
 from django.db.models.functions import Lower, Trim
+from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
 
 
 def normaliser_texte(valeur):
@@ -573,6 +575,7 @@ class Reparation(models.Model):
         ('terminee', 'Réparation effectuée'),
         ('remise_en_stock', 'Remise en stock'),
         ('restituee_entite', 'Restituée à l’entité'),
+        ('mise_hors_service', 'Mis hors service'),
     ]
     DIAGNOSTIC_CHOICES = [
         ('en_attente', 'En attente de diagnostic'),
@@ -623,6 +626,31 @@ class Reparation(models.Model):
         Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
         related_name='reparations_decisions_partagees'
     )
+    DECISION_ADMIN_CHOICES = [
+        ('approuvee', 'Mise hors service approuvée'),
+        ('refusee', 'Mise hors service refusée'),
+    ]
+    DESTINATION_REFUS_CHOICES = [
+        ('came', 'Retour au CAME'),
+        ('entite', 'Retour à l’entité'),
+    ]
+    decision_admin_statut = models.CharField(
+        max_length=20, choices=DECISION_ADMIN_CHOICES, blank=True, default=''
+    )
+    decision_admin_motif = models.TextField(blank=True, default='')
+    destination_refus = models.CharField(
+        max_length=20, choices=DESTINATION_REFUS_CHOICES, blank=True, default=''
+    )
+    date_decision_admin = models.DateTimeField(blank=True, null=True)
+    decision_admin_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_decisions_admin'
+    )
+    date_confirmation_hors_service = models.DateTimeField(blank=True, null=True)
+    confirmation_hors_service_par = models.ForeignKey(
+        Utilisateur, on_delete=models.PROTECT, blank=True, null=True,
+        related_name='reparations_confirmations_hors_service'
+    )
     prestataire = models.CharField(max_length=150, blank=True, null=True)
     commentaire = models.TextField(blank=True, default='')
     # Raison du choix final : remise au stock CAME ou restitution à l'entité.
@@ -661,3 +689,20 @@ class Reparation(models.Model):
 
     def __str__(self):
         return f"{self.ref_reparation} — {self.article}"
+
+
+class HistoriqueJustificatif(models.Model):
+    content_type = models.ForeignKey(ContentType, on_delete=models.PROTECT)
+    object_id = models.PositiveIntegerField()
+    cible = GenericForeignKey('content_type', 'object_id')
+    ancien_fichier = models.FileField(upload_to='historique/justificatifs/anciens/%Y/%m/')
+    nouveau_fichier = models.FileField(upload_to='historique/justificatifs/nouveaux/%Y/%m/')
+    remplace_par = models.ForeignKey(
+        Utilisateur,
+        on_delete=models.PROTECT,
+        related_name='justificatifs_remplaces',
+    )
+    date_remplacement = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-date_remplacement', '-id']
